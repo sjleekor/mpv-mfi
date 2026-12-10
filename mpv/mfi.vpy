@@ -4,8 +4,11 @@
 #
 # Knobs (environment variables, all optional):
 #   MFI_FPS      target fps, e.g. 60 or 120. Default: mpv's display_fps, else 60.
-#   MFI_ENGINE   "vt" (VideoToolbox, default).
+#   MFI_ENGINE   "flow" (VideoToolbox optical flow + Metal synthesis, default) or
+#                "vt" (VideoToolbox frame-rate conversion).
 #   MFI_QUALITY  0 = normal (default), 1 = quality.
+#   MFI_OCC      "flow" only: occlusion tolerance in pixels. Default 1.5.
+#   MFI_MODE     "flow" only: 0 = flow projection (default), 1 = linear approximation.
 #   MFI_SCENE    scene-cut threshold, mean |dY| in [0, 1]; 0 disables. Default 0.12.
 #   MFI_MAX_PIXELS  skip interpolation above this many pixels per frame.
 #                   Default 2073600 (1920x1080): VideoToolbox is not real time at 4K.
@@ -68,9 +71,11 @@ if src_fps and target > src_fps * 1.05 and clip.width * clip.height <= max_pixel
         clip,
         num=out_num,
         den=out_den,
-        engine=os.environ.get("MFI_ENGINE", "vt"),
+        engine=os.environ.get("MFI_ENGINE", "flow"),
         quality=int(_env_float("MFI_QUALITY", 0)),
         scene=_env_float("MFI_SCENE", 0.12),
+        occ=_env_float("MFI_OCC", 1.5),
+        mode=int(_env_float("MFI_MODE", 0)),
     )
 
 clip.set_output()

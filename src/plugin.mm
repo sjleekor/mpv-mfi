@@ -1,6 +1,10 @@
 // VapourSynth plugin "mfi": frame-rate conversion for mpv on Apple silicon.
 //
-//   core.mfi.Interpolate(clip, num=60, den=1, engine="vt", quality=0, scene=0.12)
+//   core.mfi.Interpolate(clip, num=60, den=1, engine="flow", quality=0, scene=0.12, occ=1.5, mode=0)
+//
+// engine: "flow" = VTOpticalFlow motion + our Metal synthesis (default); occ and mode apply here only
+//         "vt"   = VideoToolbox VTFrameRateConversion (motion and synthesis by Apple)
+// mode:   0 = flow projection (forward splatting, default), 1 = linear flow approximation
 //
 // Output frame n sits at source position n * (in_fps / out_fps). When that
 // position falls on a source frame the source is passed through untouched;
@@ -312,11 +316,27 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
         double scene = vsapi->mapGetFloat(in, "scene", 0, &err);
         d->sceneThr = err ? 0.12 : scene;
         const char *engineName = vsapi->mapGetData(in, "engine", 0, &err);
-        std::string engine = err ? "vt" : engineName;
+        std::string engine = err ? "flow" : engineName;
+
+        int mode = int(vsapi->mapGetInt(in, "mode", 0, &err));
+        if (err) mode = 0;
+        if (mode != 0 && mode != 1) return fail("mode must be 0 or 1");
+        double occ = vsapi->mapGetFloat(in, "occ", 0, &err);
+        if (err) occ = FlowOptions().occSigma;
+        if (!(occ > 0)) return fail("occ must be positive");
 
         std::string emsg;
-        if (engine == "vt") d->engine = make_vt_engine(vi->width, vi->height, quality, emsg);
-        else return fail("unknown engine '" + engine + "' (available: vt)");
+        if (engine == "vt") {
+            d->engine = make_vt_engine(vi->width, vi->height, quality, emsg);
+        } else if (engine == "flow") {
+            FlowOptions fo;
+            fo.quality = quality;
+            fo.occSigma = float(occ);
+            fo.mode = mode;
+            d->engine = make_flow_engine(vi->width, vi->height, fo, emsg);
+        } else {
+            return fail("unknown engine '" + engine + "' (available: vt, flow)");
+        }
         if (!d->engine) return fail(emsg);
         d->color = std::make_unique<MetalColor>();
         if (!d->color->ok()) return fail(d->color->error());
@@ -343,6 +363,6 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI
     vspapi->configPlugin("local.mfi", "mfi", "Frame interpolation for Apple silicon (VideoToolbox / Metal)",
                          VS_MAKE_VERSION(0, 1), VAPOURSYNTH_API_VERSION, 0, plugin);
     vspapi->registerFunction("Interpolate",
-                             "clip:vnode;num:int:opt;den:int:opt;engine:data:opt;quality:int:opt;scene:float:opt;",
+                             "clip:vnode;num:int:opt;den:int:opt;engine:data:opt;quality:int:opt;scene:float:opt;occ:float:opt;mode:int:opt;",
                              "clip:vnode;", create, nullptr, plugin);
 }

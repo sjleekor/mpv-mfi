@@ -26,3 +26,14 @@ public:
 
 // quality: 0 = normal, 1 = quality.
 std::unique_ptr<Engine> make_vt_engine(int width, int height, int quality, std::string &err);
+
+struct FlowOptions {
+    int quality = 0;         // VTOpticalFlow quality prioritization: 0 = normal, 1 = quality
+    float occSigma = 1.5f;   // forward-backward consistency tolerance in frame pixels
+    int mode = 0;            // 0 = flow projection (splatting), 1 = linear flow approximation
+    int cell = 4;            // splat grid cell size in frame pixels
+    int refine = 3;          // Lucas-Kanade refinement steps per grid cell (0 = off)
+    float matchSigma = 0.03f;  // two-sided luma match tolerance before falling back to one side
+};
+// Engine with VTOpticalFlow motion and Metal synthesis (see flow_engine.mm).
+std::unique_ptr<Engine> make_flow_engine(int width, int height, const FlowOptions &opt, std::string &err);

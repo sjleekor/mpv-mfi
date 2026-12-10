@@ -45,6 +45,7 @@ add_custom_command(
 add_library(mfi MODULE
   src/plugin.mm
   src/vt_engine.mm
+  src/flow_engine.mm
   src/metal_color.mm
   "${SHADER_HDR}")
 set_target_properties(mfi PROPERTIES PREFIX "lib" SUFFIX ".dylib")

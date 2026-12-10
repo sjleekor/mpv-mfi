@@ -109,3 +109,367 @@ kernel void rgba_to_chroma(texture2d<half, access::read> in [[texture(0)]],
     st(U, idx, cp.bps, cb / cp.cScale + cp.cOff, cp.maxv);
     st(V, idx, cp.bps, cr / cp.cScale + cp.cOff, cp.maxv);
 }
+
+// ---------------------------------------------------------------------------
+// Flow engine (engine="flow"): motion from VTOpticalFlow, synthesis here.
+// ---------------------------------------------------------------------------
+
+constexpr sampler kLinear(coord::normalized, address::clamp_to_edge, filter::linear);
+
+// Resamples `src` into `dst` (used to bring large frames down to the flow
+// resolution). For an exact 2x reduction the bilinear tap at the centre of
+// each 2x2 block is the box average.
+kernel void downscale(texture2d<half, access::sample> src [[texture(0)]],
+                      texture2d<half, access::write> dst [[texture(1)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(dst.get_width(), dst.get_height());
+    dst.write(src.sample(kLinear, uv), gid);
+}
+
+struct SynthParams {
+    uint  width;      // frame size in pixels
+    uint  height;
+    float2 flowScale; // flow texture value -> frame pixels
+    float t;          // phase in (0, 1)
+    float occK;       // 1 / sigma^2 of the forward-backward consistency error (frame pixels)
+    float edgeK;      // weight falloff for samples that leave the frame (per pixel outside)
+};
+
+static inline float2 flow_at(texture2d<half, access::sample> f, float2 p, constant SynthParams &sp) {
+    float2 uv = p / float2(sp.width, sp.height);
+    return float2(f.sample(kLinear, uv).xy) * sp.flowScale;
+}
+
+// Forward-backward consistency at p for the flow pair (fwd, bwd):
+// following fwd from p and then bwd should come back to p.
+static inline float fb_error(texture2d<half, access::sample> fwd, texture2d<half, access::sample> bwd,
+                             float2 p, constant SynthParams &sp) {
+    float2 a = flow_at(fwd, p, sp);
+    float2 b = flow_at(bwd, p + a, sp);
+    return length(a + b);
+}
+
+// Catmull-Rom bicubic sample at pixel position p (pixel centres at +0.5),
+// using 9 bilinear taps instead of 16 point reads.
+static inline float4 sample_cubic(texture2d<half, access::sample> t, float2 p, float2 size) {
+    const float2 sp = p - 0.5f;
+    const float2 base = floor(sp);
+    const float2 f = sp - base;
+    const float2 tc = base + 0.5f;
+    const float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+    const float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+    const float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+    const float2 w3 = f * f * (-0.5f + 0.5f * f);
+    const float2 w12 = w1 + w2;
+    const float2 u0 = (tc - 1.0f) / size;
+    const float2 u3 = (tc + 2.0f) / size;
+    const float2 u12 = (tc + w2 / w12) / size;
+    float4 r = float4(0.0f);
+    r += float4(t.sample(kLinear, float2(u0.x,  u0.y)))  * (w0.x  * w0.y);
+    r += float4(t.sample(kLinear, float2(u12.x, u0.y)))  * (w12.x * w0.y);
+    r += float4(t.sample(kLinear, float2(u3.x,  u0.y)))  * (w3.x  * w0.y);
+    r += float4(t.sample(kLinear, float2(u0.x,  u12.y))) * (w0.x  * w12.y);
+    r += float4(t.sample(kLinear, float2(u12.x, u12.y))) * (w12.x * w12.y);
+    r += float4(t.sample(kLinear, float2(u3.x,  u12.y))) * (w3.x  * w12.y);
+    r += float4(t.sample(kLinear, float2(u0.x,  u3.y)))  * (w0.x  * w3.y);
+    r += float4(t.sample(kLinear, float2(u12.x, u3.y)))  * (w12.x * w3.y);
+    r += float4(t.sample(kLinear, float2(u3.x,  u3.y)))  * (w3.x  * w3.y);
+    return r;
+}
+
+// Distance (L1, pixels) by which p lies outside the frame.
+static inline float outside(float2 p, float2 size) {
+    float2 lo = max(-p, 0.0f);
+    float2 hi = max(p - size, 0.0f);
+    return lo.x + lo.y + hi.x + hi.y;
+}
+
+// One output frame at phase t between i0 and i1.
+//   F_t->0 ~ -(1-t) t F01 + t^2 F10,  F_t->1 ~ (1-t)^2 F01 - t (1-t) F10
+// (Jiang et al., Super SloMo, CVPR 2018), then backward warp of both frames,
+// weighted by temporal distance, forward-backward consistency and whether the
+// sample stayed inside the frame.
+kernel void synth_linear(texture2d<half, access::sample> i0 [[texture(0)]],
+                  texture2d<half, access::sample> i1 [[texture(1)]],
+                  texture2d<half, access::sample> f01 [[texture(2)]],
+                  texture2d<half, access::sample> f10 [[texture(3)]],
+                  texture2d<half, access::write> out [[texture(4)]],
+                  constant SynthParams &sp [[buffer(0)]],
+                  uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= sp.width || gid.y >= sp.height) return;
+    const float t = sp.t;
+    const float2 size = float2(sp.width, sp.height);
+    const float2 p = float2(gid) + 0.5f;
+    const float2 a = flow_at(f01, p, sp);
+    const float2 b = flow_at(f10, p, sp);
+    const float2 p0 = p + (-(1.0f - t) * t * a + t * t * b);
+    const float2 p1 = p + ((1.0f - t) * (1.0f - t) * a - t * (1.0f - t) * b);
+    const float4 c0 = sample_cubic(i0, p0, size);
+    const float4 c1 = sample_cubic(i1, p1, size);
+    const float e0 = fb_error(f01, f10, p0, sp);
+    const float e1 = fb_error(f10, f01, p1, sp);
+    float w0 = (1.0f - t) * exp(-e0 * e0 * sp.occK - outside(p0, size) * sp.edgeK);
+    float w1 = t * exp(-e1 * e1 * sp.occK - outside(p1, size) * sp.edgeK);
+    // Both sides unreliable: fall back to a plain temporal blend.
+    const float floor_w = 1e-3f;
+    w0 += floor_w * (1.0f - t);
+    w1 += floor_w * t;
+    const float3 c = (w0 * c0.rgb + w1 * c1.rgb) / (w0 + w1);
+    out.write(half4(half3(c), 1.0h), gid);
+}
+
+// ---------------------------------------------------------------------------
+// Flow projection (forward splatting) for synthesis at phase t.
+//
+// Every cell of a coarse grid in the source frame is pushed along its flow to
+// where it sits at time t (tau = t for frame 0 with F01, tau = 1 - t for
+// frame 1 with F10). Where several cells land on the same spot the one with
+// the better forward-backward consistency wins (softmax splatting, Niklaus &
+// Liu, CVPR 2020): content that is about to be covered is inconsistent, so
+// the object in front keeps its motion. Spots nothing lands on are areas that
+// are not visible in that source frame at time t, so that frame gets no
+// weight there. Accumulator per cell: (sum w*z*fx, sum w*z*fy, sum w*z, sum w).
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Flow refinement: the ML flow is smooth and 1/8 of the frame size, so in fine
+// texture it is often a few tenths of a pixel off. Every cell of the splat
+// grid runs a few Lucas-Kanade steps on luma over an 8x8 window (Lucas &
+// Kanade 1981) and keeps a step only if it lowers the window's SAD.
+// Output: flow in frame pixels at the splat grid.
+// ---------------------------------------------------------------------------
+
+// Keep float2 members at 8-byte offsets: the host mirrors use float[2].
+struct RefineParams {
+    uint  width;      // frame size
+    uint  height;
+    uint  gw;         // grid size
+    uint  gh;
+    float2 flowScale; // flow texture value -> frame pixels
+    float cell;
+    uint  iters;      // 0 = resample only
+};
+
+static inline float lum(texture2d<half, access::sample> t, float2 p, float2 inv) {
+    return dot(float3(t.sample(kLinear, p * inv).rgb), float3(0.25f, 0.5f, 0.25f));
+}
+
+static inline float window_sad(texture2d<half, access::sample> base, texture2d<half, access::sample> other,
+                               float2 p, float2 f, float2 inv) {
+    float s = 0.0f;
+    for (int dy = -4; dy < 4; dy++)
+        for (int dx = -4; dx < 4; dx++) {
+            const float2 x = p + float2(dx, dy) + 0.5f;
+            s += fabs(lum(other, x + f, inv) - lum(base, x, inv));
+        }
+    return s;
+}
+
+kernel void refine(texture2d<half, access::sample> base [[texture(0)]],   // frame the flow starts in
+                   texture2d<half, access::sample> other [[texture(1)]],  // frame it points into
+                   texture2d<half, access::sample> flow [[texture(2)]],
+                   texture2d<float, access::write> out [[texture(3)]],
+                   constant RefineParams &rp [[buffer(0)]],
+                   uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= rp.gw || gid.y >= rp.gh) return;
+    const float2 size = float2(rp.width, rp.height);
+    const float2 inv = 1.0f / size;
+    const float2 p = min((float2(gid) + 0.5f) * rp.cell, size - 0.5f);
+    float2 f = float2(flow.sample(kLinear, p * inv).xy) * rp.flowScale;
+    float sad = rp.iters ? window_sad(base, other, p, f, inv) : 0.0f;
+    for (uint it = 0; it < rp.iters; it++) {
+        float gxx = 0, gxy = 0, gyy = 0, bx = 0, by = 0;
+        for (int dy = -4; dy < 4; dy++) {
+            for (int dx = -4; dx < 4; dx++) {
+                const float2 x = p + float2(dx, dy) + 0.5f;
+                const float2 q = x + f;
+                const float ix = 0.5f * (lum(other, q + float2(1, 0), inv) - lum(other, q - float2(1, 0), inv));
+                const float iy = 0.5f * (lum(other, q + float2(0, 1), inv) - lum(other, q - float2(0, 1), inv));
+                const float e = lum(other, q, inv) - lum(base, x, inv);
+                gxx += ix * ix; gxy += ix * iy; gyy += iy * iy;
+                bx += ix * e; by += iy * e;
+            }
+        }
+        const float det = gxx * gyy - gxy * gxy;
+        if (det < 1e-8f) break;
+        float2 d = -float2(gyy * bx - gxy * by, gxx * by - gxy * bx) / det;
+        const float len = length(d);
+        if (len > 1.0f) d /= len;
+        const float s2 = window_sad(base, other, p, f + d, inv);
+        if (s2 >= sad) break;
+        sad = s2;
+        f += d;
+        if (len < 0.01f) break;
+    }
+    out.write(float4(f, 0.0f, 0.0f), gid);
+}
+
+struct SplatParams {
+    uint  width;      // frame size in pixels
+    uint  height;
+    uint  gw;         // splat grid size in cells
+    uint  gh;
+    float cell;       // frame pixels per cell
+    float tau;        // fraction of the flow to travel
+    float2 unused;
+    float occK;       // 1 / sigma^2 of the consistency error
+};
+
+constexpr sampler kLinearG(coord::normalized, address::clamp_to_edge, filter::linear);
+
+// Refined flows live on the splat grid, already in frame pixels.
+static inline float2 flow_px(texture2d<float, access::sample> f, float2 p, constant SplatParams &sp) {
+    return f.sample(kLinearG, p / (float2(sp.gw, sp.gh) * sp.cell)).xy;
+}
+
+kernel void splat(texture2d<float, access::sample> fs [[texture(0)]],  // refined flow of the source frame
+                  texture2d<float, access::sample> fo [[texture(1)]],  // refined flow of the other frame
+                  device atomic_float *acc [[buffer(0)]],
+                  constant SplatParams &sp [[buffer(1)]],
+                  uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= sp.gw || gid.y >= sp.gh) return;
+    const float2 p = (float2(gid) + 0.5f) * sp.cell;
+    const float2 f = flow_px(fs, p, sp);
+    const float2 g = flow_px(fo, p + f, sp);
+    const float2 d = f + g;
+    const float z = exp(-min(dot(d, d) * sp.occK, 30.0f)) + 1e-6f;
+    const float2 q = (p + sp.tau * f) / sp.cell - 0.5f;
+    const float2 q0 = floor(q);
+    const float2 fr = q - q0;
+    for (int dy = 0; dy < 2; dy++) {
+        for (int dx = 0; dx < 2; dx++) {
+            const int x = int(q0.x) + dx, y = int(q0.y) + dy;
+            if (x < 0 || y < 0 || x >= int(sp.gw) || y >= int(sp.gh)) continue;
+            const float b = (dx ? fr.x : 1.0f - fr.x) * (dy ? fr.y : 1.0f - fr.y);
+            if (b <= 0.0f) continue;
+            device atomic_float *a = acc + 4 * (uint(y) * sp.gw + uint(x));
+            atomic_fetch_add_explicit(a + 0, b * z * f.x, memory_order_relaxed);
+            atomic_fetch_add_explicit(a + 1, b * z * f.y, memory_order_relaxed);
+            atomic_fetch_add_explicit(a + 2, b * z, memory_order_relaxed);
+            atomic_fetch_add_explicit(a + 3, b, memory_order_relaxed);
+        }
+    }
+}
+
+// Accumulator -> texture (projected flow xy, coverage). Holes get the flow of
+// their neighbourhood so warping stays smooth, but keep their low coverage.
+kernel void splat_resolve(device const float4 *acc [[buffer(0)]],
+                          constant SplatParams &sp [[buffer(1)]],
+                          texture2d<float, access::write> out [[texture(0)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= sp.gw || gid.y >= sp.gh) return;
+    const float4 a = acc[gid.y * sp.gw + gid.x];
+    float2 f = float2(0.0f);
+    if (a.w > 0.05f) {
+        f = a.xy / a.z;
+    } else {
+        float3 s = float3(0.0f);
+        for (int r = 1; r <= 4 && s.z <= 0.0f; r *= 2) {
+            for (int dy = -r; dy <= r; dy += r) {
+                for (int dx = -r; dx <= r; dx += r) {
+                    const int x = clamp(int(gid.x) + dx, 0, int(sp.gw) - 1);
+                    const int y = clamp(int(gid.y) + dy, 0, int(sp.gh) - 1);
+                    const float4 n = acc[uint(y) * sp.gw + uint(x)];
+                    if (n.w > 0.05f) s += float3(n.xy / n.z, 1.0f);
+                }
+            }
+        }
+        if (s.z > 0.0f) f = s.xy / s.z;
+    }
+    out.write(float4(f, a.w, 0.0f), gid);
+}
+
+struct SplatSynthParams {
+    uint  width;
+    uint  height;
+    uint  gw;         // projected-flow grid size
+    uint  gh;
+    float cell;       // frame pixels per grid cell
+    float t;
+    float edgeK;
+    float covLo;      // coverage below this: frame not visible here
+    float covHi;      // coverage above this: frame fully visible
+    float matchK;     // 1 / sigma^2 of the two-sided match cost (luma, 0..1)
+};
+
+constexpr sampler kLinearF(coord::normalized, address::clamp_to_edge, filter::linear);
+
+static inline float luma_at(texture2d<half, access::sample> t, float2 p, float2 size) {
+    return dot(float3(t.sample(kLinear, p / size).rgb), float3(0.25f, 0.5f, 0.25f));
+}
+
+// Mean absolute luma difference between frame 0 around p0 and frame 1 around
+// p1 (5-point cross). Low when both samples show the same content.
+static inline float match_cost(texture2d<half, access::sample> i0, texture2d<half, access::sample> i1,
+                               float2 p0, float2 p1, float2 size) {
+    const float2 o[5] = {float2(0, 0), float2(-1.5f, 0), float2(1.5f, 0), float2(0, -1.5f), float2(0, 1.5f)};
+    float c = 0.0f;
+    for (int k = 0; k < 5; k++) c += fabs(luma_at(i0, p0 + o[k], size) - luma_at(i1, p1 + o[k], size));
+    return c * 0.2f;
+}
+
+// One output frame at phase t from the two projected flows.
+//
+// 1. Candidates: the projected flows of the 2x2 grid cells around the pixel,
+//    from both frames (8 trajectories). The one whose two ends look most
+//    alike is taken; this puts motion boundaries on the right pixel even
+//    though the flow itself is coarse.
+// 2. If even the best trajectory does not match (the pixel is visible in
+//    only one frame), each frame is warped with its own interpolated
+//    projected flow and weighted by its coverage: the frame where nothing
+//    landed does not see this spot.
+kernel void synth_splat(texture2d<half, access::sample> i0 [[texture(0)]],
+                        texture2d<half, access::sample> i1 [[texture(1)]],
+                        texture2d<float, access::sample> pa [[texture(2)]],  // from frame 0 (F01)
+                        texture2d<float, access::sample> pb [[texture(3)]],  // from frame 1 (F10)
+                        texture2d<half, access::write> out [[texture(4)]],
+                        constant SplatSynthParams &sp [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= sp.width || gid.y >= sp.height) return;
+    const float t = sp.t;
+    const float2 size = float2(sp.width, sp.height);
+    const float2 p = float2(gid) + 0.5f;
+
+    // Step 1: best two-sided trajectory among the neighbouring cells.
+    const float2 q = p / sp.cell - 0.5f;
+    const int2 q0 = int2(floor(q));
+    float best = 1e9f;
+    float2 b0 = p, b1 = p;
+    for (int side = 0; side < 2; side++) {
+        for (int k = 0; k < 4; k++) {
+            const uint2 c = uint2(clamp(q0 + int2(k & 1, k >> 1), int2(0), int2(sp.gw - 1, sp.gh - 1)));
+            const float4 v = side ? pb.read(c) : pa.read(c);
+            // Frame 0's view: the content moves by f from frame 0 to 1.
+            // Frame 1's view: it moves by -g.
+            const float2 f = side ? -v.xy : v.xy;
+            const float2 p0 = p - t * f;
+            const float2 p1 = p + (1.0f - t) * f;
+            if (outside(p0, size) > 0.0f || outside(p1, size) > 0.0f) continue;
+            const float cost = match_cost(i0, i1, p0, p1, size) + (v.z < sp.covLo ? 0.01f : 0.0f);
+            if (cost < best) { best = cost; b0 = p0; b1 = p1; }
+        }
+    }
+    const float alpha = best < 1e8f ? exp(-best * best * sp.matchK) : 0.0f;
+
+    float3 c = float3(0.0f);
+    if (alpha > 0.0f) {
+        c = alpha * ((1.0f - t) * sample_cubic(i0, b0, size).rgb + t * sample_cubic(i1, b1, size).rgb);
+    }
+    if (alpha < 1.0f) {
+        // Step 2: one-sided fallback.
+        const float4 A = pa.sample(kLinearF, p / size);
+        const float4 B = pb.sample(kLinearF, p / size);
+        const float2 p0 = p - t * A.xy;
+        const float2 p1 = p - (1.0f - t) * B.xy;
+        const float4 c0 = sample_cubic(i0, p0, size);
+        const float4 c1 = sample_cubic(i1, p1, size);
+        float w0 = (1.0f - t) * smoothstep(sp.covLo, sp.covHi, A.z) * exp(-outside(p0, size) * sp.edgeK);
+        float w1 = t * smoothstep(sp.covLo, sp.covHi, B.z) * exp(-outside(p1, size) * sp.edgeK);
+        const float floor_w = 1e-3f;
+        w0 += floor_w * (1.0f - t);
+        w1 += floor_w * t;
+        c += (1.0f - alpha) * (w0 * c0.rgb + w1 * c1.rgb) / (w0 + w1);
+    }
+    out.write(half4(half3(c), 1.0h), gid);
+}

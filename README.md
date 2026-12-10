@@ -1,12 +1,13 @@
 # mfi — Apple silicon용 동영상 프레임 보간 (mpv + VapourSynth)
 
 SVP처럼 mpv 재생 중에 중간 프레임을 만들어 넣는 VapourSynth 플러그인이다.
-arm64 네이티브로 빌드하고 GPU는 Metal, 보간은 macOS VideoToolbox를 쓴다.
+arm64 네이티브로 빌드하고 GPU는 Metal을 쓴다. 움직임은 macOS VideoToolbox의 ML 광학 흐름에서 얻고, 프레임 합성은 직접 만든 Metal 커널이 한다.
 
-| 항목 | 상태 (2026-12-10) |
+| 항목 | 상태 (2026-12-11) |
 |---|---|
-| 1단계: VideoToolbox 엔진 (`engine="vt"`) | **동작함.** 1080p 실시간, 4K는 실시간이 안 됨 |
-| 2단계: Metal 엔진 (`engine="metal"`) | 설계만 있음 — [docs/plan.md](docs/plan.md) |
+| 1단계: VideoToolbox 엔진 (`engine="vt"`) | 동작함. 1080p 실시간, 4K는 실시간이 안 됨 |
+| 2단계 M1: 흐름 + Metal 합성 엔진 (`engine="flow"`, 기본값) | **동작함.** 1080p 평가에서 `vt`보다 PSNR이 높고, 4K 23.976→60이 실시간 1.19배 |
+| 2단계 M2\~M5 | 계획 — [docs/plan.md](docs/plan.md) |
 | 관련 알고리즘·논문 조사 | [docs/svp_algorithms_and_papers.md](docs/svp_algorithms_and_papers.md) |
 
 ## 구조
@@ -15,8 +16,15 @@ arm64 네이티브로 빌드하고 GPU는 Metal, 보간은 macOS VideoToolbox를
 mpv ──(디코딩된 YUV 프레임)──► mfi.vpy ──► mfi.Interpolate
                                               │
                     YUV → RGBA16F (Metal) ────┤
-                    VTFrameRateConversion ────┤  소스 프레임 쌍 하나당 한 번 호출
+                    엔진 ─────────────────────┤  소스 프레임 쌍 하나당 한 번 호출
                     RGBA16F → YUV (Metal) ────┘  그 사이 출력 프레임을 한꺼번에 만든다
+
+엔진 "flow" (기본)                               엔진 "vt"
+  1080p보다 크면 축소 (Metal)                      VTFrameRateConversion
+  VTOpticalFlow: 양방향 흐름, 1/8 해상도            (움직임과 합성 모두 Apple)
+  Lucas-Kanade 보정: 4px 격자, 서브픽셀 (Metal)
+  시점 t로 흐름 투사 + 가림 판정 (Metal)
+  픽셀마다 흐름 후보 선택 후 합성 (Metal)
 ```
 
 - 출력 프레임 n의 시각이 소스 프레임과 정확히 겹치면 소스를 그대로 내보낸다.
@@ -26,11 +34,13 @@ mpv ──(디코딩된 YUV 프레임)──► mfi.vpy ──► mfi.Interpolat
 | 파일 | 내용 |
 |---|---|
 | `src/plugin.mm` | VapourSynth 필터: 시간 계산, 프레임 쌍 캐시, 장면 전환 |
-| `src/vt_engine.mm` | VideoToolbox `VTFrameRateConversion` 엔진 |
-| `src/metal_color.mm`, `src/shaders.metal` | YUV ↔ RGBA16F 변환 (Metal compute) |
-| `src/engine.h` | 엔진 인터페이스 (2단계 Metal 엔진이 같은 자리에 들어간다) |
+| `src/flow_engine.mm` | `flow` 엔진: VTOpticalFlow 호출과 Metal 커널 실행 순서 |
+| `src/vt_engine.mm` | `vt` 엔진: VideoToolbox `VTFrameRateConversion` |
+| `src/shaders.metal` | Metal 커널 전부: YUV ↔ RGBA16F, 축소, 흐름 보정, 투사, 합성 |
+| `src/metal_color.mm` | YUV ↔ RGBA16F 변환 호출 |
+| `src/engine.h` | 엔진 인터페이스와 `flow` 엔진 옵션 |
 | `mpv/mfi.vpy` | mpv가 부르는 스크립트. 목표 fps는 디스플레이 주사율 |
-| `tools/eval_pan.sh` | 정답 영상과 비교하는 품질 평가 |
+| `tools/eval.sh` | 정답 영상과 비교하는 품질 평가 (패닝, 가림) |
 
 ## 빌드와 설치
 
@@ -59,46 +69,56 @@ I vf toggle vapoursynth=~~/vapoursynth/mfi.vpy:buffered-frames=8:concurrent-fram
 | 변수 | 기본값 | 뜻 |
 |---|---|---|
 | `MFI_FPS` | 디스플레이 주사율, 모르면 60 | 목표 fps |
-| `MFI_QUALITY` | 0 | 1이면 VideoToolbox 품질 우선 모드 |
+| `MFI_ENGINE` | `flow` | `flow` 또는 `vt` |
+| `MFI_QUALITY` | 0 | 1이면 VideoToolbox 품질 우선 모드(`flow`는 흐름, `vt`는 보간 전체) |
 | `MFI_SCENE` | 0.12 | 장면 전환 문턱(0\~1). 0이면 끈다 |
+| `MFI_OCC` | 1.5 | `flow`만: 가림 판정의 앞뒤 흐름 일치 허용치(픽셀) |
+| `MFI_MODE` | 0 | `flow`만: 0 = 흐름 투사, 1 = 선형 근사(비교용) |
 | `MFI_MAX_PIXELS` | 2073600 (1920×1080) | 이보다 큰 영상은 보간하지 않는다 |
 | `MFI_PLUGIN` | 스크립트 옆 `libmfi.dylib` | 플러그인 경로 |
 
 ## 측정 결과 (M5 Max, macOS 27.2)
 
-### 품질 — `tools/eval_pan.sh`
+### 품질 — `tools/eval.sh`
 
-정지 이미지를 알려진 속도로 패닝한 23.976fps 영상을 60fps로 바꾸고, 같은 경로로 직접 만든 60fps 정답과 비교했다. 10\~470번 프레임의 PSNR 평균이다.
+정지 이미지(만델브로 집합 깊은 확대: 가운데 띠는 촘촘한 질감, 나머지는 매끈한 그라데이션)로 24fps 입력과 60fps 정답을 같은 시간축에서 만들었다. 출력 10\~470번 프레임 중 보간된 프레임만의 PSNR 평균이다. 소스와 시각이 겹쳐 그대로 통과하는 다섯 번째 프레임은 뺐다.
 
-| 방법 | 평균 PSNR | 가장 나쁜 프레임 |
-|---|---:|---:|
-| 프레임 반복 (`fps=60`) | 26.43 dB | 20.93 dB |
-| 섞기 (`framerate=60`) | 27.61 dB | 23.14 dB |
-| ffmpeg `minterpolate` (mci) | 30.66 dB | 24.21 dB |
-| MVTools `FlowFPS` (SVP 엔진의 원조) | 34.39 dB | 26.91 dB |
-| **mfi `vt`** | **37.86 dB** | **31.37 dB** |
-| mfi `vt`, `quality=1` | 37.49 dB | 22.48 dB |
+- `pan`: 대각선 패닝 (240, −240) px/s.
+- `occl`: 가로 패닝 위로 질감 있는 480×360 조각이 반대로 지나간다. 입력 프레임마다 배경 20px가 가려지고 드러난다.
 
-패닝은 쉬운 움직임이다. 가림·빠른 움직임·자막이 있는 실제 영상에서는 아직 평가하지 않았다.
+| 방법 | pan 평균 | pan 최악 | occl 평균 | occl 최악 |
+|---|---:|---:|---:|---:|
+| 프레임 반복 (`fps=60`) | 19.40 | 15.82 | 16.75 | 15.61 |
+| 섞기 (`framerate=60`) | 20.69 | 17.68 | 18.09 | 17.55 |
+| ffmpeg `minterpolate` (mci) | 25.52 | 19.39 | 23.35 | 19.39 |
+| MVTools `FlowFPS` (SVP 엔진의 원조) | 26.88 | 23.25 | 33.96 | 22.88 |
+| mfi `vt` | 43.44 | 38.02 | 41.53 | 38.94 |
+| mfi `vt`, `quality=1` | 44.74 | 40.61 | 43.91 | 41.94 |
+| mfi `flow` | 43.82 | 36.38 | 48.30 | 41.55 |
+| **mfi `flow`, `quality=1`** | **47.24** | 39.79 | **51.57** | **47.23** |
 
-### 속도 — `mpv --vo=null --untimed`, mpv 시작 시간 포함
+단위는 dB다. 합성 영상 두 개의 결과다. 자막·애니메이션·실제 카메라 영상에서는 아직 평가하지 않았다.
 
-| 입력 → 출력 | 실시간 대비 |
-|---|---:|
-| 1080p 23.976 → 60 | 1.65\~1.71배 |
-| 1080p 23.976 → 120 | 1.36배 |
-| 1080p 23.976 → 120, `quality=1` | 1.16배 |
-| 4K 10비트 23.976 → 60 | **0.56배 (실시간 안 됨)** |
+### 속도 — `mpv --vo=null --untimed`, mpv 시작 시간 포함, 실시간 대비 배수
 
-4K는 VideoToolbox 호출 하나가 약 54ms 걸려 24fps 예산(41.7ms)을 넘는다. 그래서 `mfi.vpy`는 기본으로 1080p보다 큰 영상을 보간하지 않는다. 4K는 2단계 Metal 엔진의 목표다.
+| 입력 → 출력 | `vt` | `vt` q=1 | `flow` | `flow` q=1 |
+|---|---:|---:|---:|---:|
+| 1080p 23.976 → 60 | 1.82 | 1.38 | **1.99** | 1.64 |
+| 1080p 23.976 → 120 | 1.40 | 1.15 | **1.51** | 1.14 |
+| 4K 10비트 23.976 → 60 | 0.56 | 0.54 | **1.19** | 0.98 |
+| 4K 10비트 23.976 → 120 | 0.53 | — | 0.86 | — |
+
+`flow`는 4K에서도 흐름을 1080p로 줄여 구하므로 4K 60fps가 실시간을 넘는다. 다만 4K 화질은 아래 한계에 적은 문제가 있어 `mfi.vpy`는 여전히 기본으로 1080p보다 큰 영상을 보간하지 않는다.
 
 ### 정확도
 
-- 정지 영상 왕복(YUV → RGBA16F → VideoToolbox → YUV): Y 49.9\~54.4 dB, U/V 56.7\~63.9 dB.
-- 장면 전환: 감지기를 켜면 섞인 프레임 없이 넘어간다. 끄면(`MFI_SCENE=0`) VideoToolbox가 두 장면을 일그러뜨려 이어 붙인다. 문턱 0.12는 합성 영상으로만 확인했다.
+- 정지 영상 왕복(YUV → RGBA16F → 엔진 → YUV), `flow`: 8비트 1080p Y 63.1 dB / U 78.5 / V 81.2, 10비트 4K Y 59.4 / U 70.7 / V 70.3. (`vt`는 Y 49.9\~54.4, U/V 56.7\~63.9.)
+- 장면 전환: 감지기를 켜면 섞인 프레임 없이 넘어간다(두 엔진 모두 확인). 끄면(`MFI_SCENE=0`) `vt`가 두 장면을 일그러뜨려 이어 붙인다. 문턱 0.12는 합성 영상으로만 확인했다.
+- 입력 4:4:4 8비트 1279×719, 4:2:2 10비트 1280×720, 4:2:0 1918×1080, 4K 10비트, 3840×1600, 2560×1440에서 오류 없이 동작한다.
 
 ## 알려진 한계
 
+- **4K `flow` 화질이 아직 낮다.** 3840×1600 패닝에서 `flow` q=1이 38.25 dB로 `vt` q=1(43.70 dB)보다 낮다. 2560×1440에서는 반대로 `flow` 53.92 dB, `vt` 29.05 dB였다. 흐름 입력을 2배로 줄이는 경로의 문제로 보고 2단계 M2에서 다룬다.
 - mpv 인코딩 모드(`--o`)에서 끝의 프레임 2\~3개가 빠진다(480개 중 478개). 재생에는 영향이 없을 것으로 보지만 확인하지 않았다.
-- VideoToolbox 호출이 끝날 때까지 필터가 멈춰 기다린다. 비동기로 바꾸면 1080p 여유가 더 생긴다.
+- 엔진 호출이 끝날 때까지 필터가 멈춰 기다리고, YUV ↔ RGBA 변환은 CPU 복사를 거친다. M2·M5에서 줄인다.
 - 실제 화면 재생(ProMotion 120Hz)에서 끊김이 없는지는 아직 눈으로 확인하지 않았다.
