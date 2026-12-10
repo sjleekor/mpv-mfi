@@ -2,7 +2,9 @@
 # Builds "mpv (mfi).app" into ~/Applications: a small AppleScript applet that
 # opens videos in Homebrew mpv, so it shows up in Finder's right-click
 # "Open With" menu for video files (and can be made the default player).
-# Source: macos/mpv-mfi.applescript. MFI_APP_DIR overrides the folder.
+# Later files go to the window the app started (macos/mfi-open, bundled).
+# Source: macos/mpv-mfi.applescript, macos/mfi-open. MFI_APP_DIR overrides
+# the folder.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -16,9 +18,10 @@ trap 'rm -rf "$TMP"' EXIT
 VS=$(brew --prefix vapoursynth 2>/dev/null || echo /opt/homebrew/opt/vapoursynth)
 VSGLOB="$VS/libexec/lib/python*/site-packages/vapoursynth/libvsscript.dylib"
 ls $VSGLOB >/dev/null 2>&1 || echo "warning: no $VSGLOB; mpv will run without frame interpolation" >&2
-sed -e "s|@MPV@|$MPV|" -e "s|@VSGLOB@|$VSGLOB|" "$ROOT/macos/mpv-mfi.applescript" > "$TMP/main.applescript"
-osacompile -o "$TMP/mpv (mfi).app" "$TMP/main.applescript"
+osacompile -o "$TMP/mpv (mfi).app" "$ROOT/macos/mpv-mfi.applescript"
 B="$TMP/mpv (mfi).app/Contents"
+sed -e "s|@MPV@|$MPV|" -e "s|@VSGLOB@|$VSGLOB|" "$ROOT/macos/mfi-open" > "$B/Resources/mfi-open"
+chmod 755 "$B/Resources/mfi-open"
 PL="$B/Info.plist"
 
 # Identity, and video types only (osacompile declares every file type).

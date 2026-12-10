@@ -1,0 +1,65 @@
+#!/bin/sh
+# mfi-open: opens videos in the mpv window that "mpv (mfi)" started, or
+# starts one. Bundled in the app (Contents/Resources) by scripts/install-app.sh,
+# which replaces @MPV@ with the mpv path and @VSGLOB@ with a glob for
+# VapourSynth's libvsscript.dylib.
+#
+#   mfi-open [file ...]
+#
+# The first file replaces what is playing, the others are appended to the
+# playlist. mpv has no single-window option, so the app's mpv listens on an
+# IPC socket and later files are sent there ("loadfile"). Only mpv started
+# here opens the socket; mpv started from a terminal behaves as before. The
+# path differs from /tmp/mpvsocket, which SVP uses to find mpv and attach its
+# own filter.
+
+MPV="@MPV@"
+SOCK="/tmp/mpv-mfi-$(id -u).sock"
+
+# Send to the running mpv. Exits 1 when there is none (no socket, or a stale
+# one left by a crash), and the script goes on to start mpv.
+/usr/bin/perl - "$SOCK" "$@" <<'PERL' && exit 0
+use strict;
+use warnings;
+use IO::Socket::UNIX;
+use IO::Select;
+use JSON::PP;
+
+my $path = shift;
+my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM(), Peer => $path) or exit 1;
+exit 0 unless @ARGV;  # app started without files: the window is already there
+
+# Arguments are UTF-8 bytes; JSON::PP without utf8 passes them through as is.
+my $json = JSON::PP->new;
+my @cmds = (['write-watch-later-config']);  # keep the position of what is playing
+my $mode = 'replace';
+for my $f (@ARGV) {
+    push @cmds, ['loadfile', $f, $mode];
+    $mode = 'append';
+}
+push @cmds, ['set_property', 'pause', JSON::PP::false];
+
+my $id = 0;
+print $s $json->encode({command => $_, request_id => ++$id}), "\n" for @cmds;
+
+# Wait until mpv has answered every command (event lines have no request_id).
+my $sel = IO::Select->new($s);
+my ($buf, %done) = ('');
+while (keys %done < $id && $sel->can_read(2)) {
+    sysread($s, $buf, 65536, length $buf) or last;
+    while ($buf =~ s/^([^\n]*)\n//) {
+        my $r = eval { $json->decode($1) } or next;
+        $done{$r->{request_id}} = 1 if defined $r->{request_id};
+    }
+}
+exit 0;
+PERL
+
+# No running mpv: start one. Apps started from Finder do not read shell
+# profiles, and mpv looks for libvapoursynth-script.dylib, a name Homebrew
+# does not install; VSSCRIPT_PATH points it at the real library. A glob, so it
+# survives Python version changes.
+for f in @VSGLOB@; do [ -f "$f" ] && export VSSCRIPT_PATH="$f"; done
+# focus-on=all: bring the window to the front for every new file, not only
+# the first.
+exec "$MPV" --player-operation-mode=pseudo-gui --input-ipc-server="$SOCK" --focus-on=all -- "$@"

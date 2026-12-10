@@ -81,6 +81,10 @@ scripts/install-app.sh
 
 `~/Applications/mpv (mfi).app`을 만든다. 동영상 파일을 우클릭해 "다음으로 열기 → mpv (mfi)"로 연다. 늘 이것으로 열려면 파일의 "정보 가져오기 → 다음으로 열기"에서 고르고 "모두 변경"을 누른다. 앱을 그냥 실행하면 빈 mpv 창이 뜨고, 거기에 파일을 끌어 놓으면 된다.
 
+- **창 하나로 연다.** 이 앱이 띄운 mpv 창이 있으면 새 파일을 그 창에서 연다. 여러 파일을 고르면 첫 파일을 지금 것과 바꾸고 나머지는 재생 목록 뒤에 붙인다. 멈춰 있었어도 바로 재생하고, 창을 앞으로 가져온다(`focus-on=all`). 바꾸기 전에 보던 파일의 위치를 저장하므로(`write-watch-later-config`), `save-position-on-quit`을 켜 두었으면 다음에 그 파일을 열 때 이어 본다.
+  - mpv에는 창을 하나만 쓰게 하는 옵션이 없다. 그래서 앱이 띄운 mpv만 IPC 소켓(`/tmp/mpv-mfi-<uid>.sock`)을 열고, 다음 파일은 번들 안의 `mfi-open`(원본 `macos/mfi-open`)이 그 소켓으로 `loadfile`을 보낸다. 창이 없거나 소켓이 죽었으면 mpv를 새로 띄운다.
+  - 터미널에서 띄운 mpv는 소켓을 열지 않아 따로 뜬다. 소켓 경로는 SVP가 mpv를 찾는 `/tmp/mpvsocket`과 다르다. 같으면 SVP가 붙어 보간을 한 번 더 걸 수 있다.
+
 - Homebrew mpv에는 앱 번들이 없어 Finder 메뉴에 나오지 않는다. 이 앱은 파일을 받아 mpv를 실행하는 AppleScript 애플릿이다. 동영상 형식(mp4, mkv, mov, webm, avi, ts 등)만 등록한다.
 - Finder에서 띄운 앱은 셸 설정(`.zshrc`)을 읽지 않는다. 그래서 mpv가 VapourSynth를 찾도록 앱이 `VSSCRIPT_PATH`를 직접 넣는다.
 - 외장 디스크의 파일을 처음 열 때 macOS가 "mpv (mfi)"의 접근 허용을 물을 수 있다.
