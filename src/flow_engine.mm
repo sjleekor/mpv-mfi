@@ -30,6 +30,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cmath>
+#include <map>
+#include <mutex>
+#include <tuple>
+#include <vector>
 
 namespace {
 
@@ -49,7 +53,6 @@ struct SplatParams {
     uint32_t width, height, gw, gh;
     float cell;
     float tau;
-    float flowScale[2];
     float occK;
 };
 
@@ -63,7 +66,6 @@ struct RefineParams {
 };
 static_assert(offsetof(RefineParams, flowCell) == 16, "float2 must be 8-byte aligned for Metal");
 static_assert(offsetof(RefineParams, priorScale) == 32, "float2 must be 8-byte aligned for Metal");
-static_assert(offsetof(SplatParams, flowScale) == 24, "float2 must be 8-byte aligned for Metal");
 static_assert(offsetof(SynthParams, flowCell) == 8, "float2 must be 8-byte aligned for Metal");
 
 struct BMParams {
@@ -72,6 +74,7 @@ struct BMParams {
     float priorScale;
     float lambda;
     uint32_t usePrior;
+    float outCost;
 };
 
 constexpr int kBlock = 8;         // block matching block size and spacing (bm_search assumes 8)
@@ -86,6 +89,8 @@ struct SplatSynthParams {
     float covLo;
     float covHi;
     float matchK;
+    uint32_t debug;
+    float zero;
 };
 
 constexpr float kEdgeK = 0.5f;
@@ -121,11 +126,39 @@ OSType first_format(id v) {
     return [v isKindOfClass:[NSNumber class]] ? [(NSNumber *)v unsignedIntValue] : 0;
 }
 
+// VTOpticalFlow sessions outlive engines. mpv rebuilds the filter on every
+// seek, and starting a session takes about 0.5 s (1080p), which stalled each
+// seek; a session from the last engine with the same flow size and quality
+// is taken over instead. At most kIdlePerKey idle sessions are kept per key.
+bool log_on() {  // MFI_LOG=1, as in plugin.mm
+    static const bool on = [] { const char *v = getenv("MFI_LOG"); return v && *v && *v != '0'; }();
+    return on;
+}
+
+struct VTSession {
+    VTFrameProcessor *proc;
+    VTOpticalFlowConfiguration *cfg;
+};
+using VTKey = std::tuple<int, int, int>;  // flow width, height, quality
+constexpr size_t kIdlePerKey = 2;
+std::mutex g_vtMutex;
+std::map<VTKey, std::vector<VTSession>> &vt_idle() {
+    static auto *m = new std::map<VTKey, std::vector<VTSession>>;  // never destroyed: outlives engines at exit
+    return *m;
+}
+
 class FlowEngine final : public Engine {
 public:
     ~FlowEngine() override {
         @autoreleasepool {
-            if (proc_) [proc_ endSession];
+            if (proc_) {
+                std::lock_guard<std::mutex> lock(g_vtMutex);
+                auto &idle = vt_idle()[VTKey{fw_, fh_, opt_.quality}];
+                if (idle.size() < kIdlePerKey) idle.push_back({proc_, cfg_});
+                else [proc_ endSession];
+                if (log_on()) fprintf(stderr, "mfi: VTOpticalFlow session parked (%zu idle)\n", idle.size());
+                proc_ = nil;
+            }
         }
         for (CVPixelBufferRef pb : {fwd_, bwd_, smallA_, smallB_})
             if (pb) CVPixelBufferRelease(pb);
@@ -173,6 +206,10 @@ public:
             id<MTLFunction> f = [lib newFunctionWithName:name];
             *slot = f ? [device_ newComputePipelineStateWithFunction:f error:&ce] : nil;
             if (!*slot) { err = std::string("pipeline failed: ") + name.UTF8String; return false; }
+        }
+        if (bmSearch_.threadExecutionWidth != 32) {  // bm_search: one 32-lane SIMD group per block
+            err = "block matching needs a SIMD width of 32";
+            return false;
         }
         if (CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device_, nullptr, &texCache_) != kCVReturnSuccess) {
             err = "CVMetalTextureCacheCreate failed";
@@ -339,7 +376,7 @@ public:
                     // Project F01 to time t (frame 0's view) and F10 to time t (frame 1's view).
                     for (int side = 0; side < 2; side++) {
                         SplatParams pp{uint32_t(w_), uint32_t(h_), uint32_t(gw_), uint32_t(gh_), float(std::max(1, opt_.cell)),
-                                       side ? 1.0f - t : t, {0, 0}, occK};
+                                       side ? 1.0f - t : t, occK};
                         [enc setComputePipelineState:splat_];
                         [enc setTexture:refined_[side] atIndex:0];
                         [enc setTexture:refined_[1 - side] atIndex:1];
@@ -351,7 +388,8 @@ public:
                         dispatch(enc, resolve_, gw_, gh_);
                     }
                     SplatSynthParams sp{uint32_t(w_), uint32_t(h_), uint32_t(gw_), uint32_t(gh_), float(std::max(1, opt_.cell)),
-                                        t, kEdgeK, 0.05f, 0.5f, 1.0f / (opt_.matchSigma * opt_.matchSigma)};
+                                        t, kEdgeK, 0.05f, 0.5f, 1.0f / (opt_.matchSigma * opt_.matchSigma),
+                                        uint32_t(opt_.debug), opt_.zero};
                     [enc setComputePipelineState:synthSplat_];
                     [enc setTexture:t0 atIndex:0];
                     [enc setTexture:t1 atIndex:1];
@@ -382,6 +420,7 @@ public:
                 return false;
             }
             if (mcb) times_.flow = gpu_ms(mcb);
+
             if (rcb) times_.refineGpu = gpu_ms(rcb);
             times_.synthGpu = gpu_ms(cb);
             times_.total = now_ms() - t_start;
@@ -397,23 +436,35 @@ private:
             err = "VTOpticalFlow needs macOS 15.4 or later";
             return false;
         }
-        auto q = opt_.quality ? VTOpticalFlowConfigurationQualityPrioritizationQuality
-                              : VTOpticalFlowConfigurationQualityPrioritizationNormal;
-        VTOpticalFlowConfiguration *cfg = [[VTOpticalFlowConfiguration alloc]
-            initWithFrameWidth:fw_ frameHeight:fh_ qualityPrioritization:q
-                      revision:VTOpticalFlowConfiguration.defaultRevision];
-        if (!cfg) { err = "VTOpticalFlow rejected the flow size"; return false; }
-        if (![cfg.frameSupportedPixelFormats containsObject:@(kCVPixelFormatType_64RGBAHalf)]) {
-            err = "VTOpticalFlow does not accept RGBA16F on this OS version";
-            return false;
+        {
+            std::lock_guard<std::mutex> lock(g_vtMutex);
+            auto &idle = vt_idle()[VTKey{fw_, fh_, opt_.quality}];
+            if (!idle.empty()) {
+                proc_ = idle.back().proc;
+                cfg_ = idle.back().cfg;
+                idle.pop_back();
+            }
         }
-        proc_ = [[VTFrameProcessor alloc] init];
-        NSError *e = nil;
-        if (![proc_ startSessionWithConfiguration:cfg error:&e]) {
-            err = std::string("VTOpticalFlow startSession failed: ") + (e ? e.description.UTF8String : "unknown");
-            proc_ = nil;
-            return false;
+        if (log_on()) fprintf(stderr, "mfi: VTOpticalFlow session %s\n", proc_ ? "reused" : "new");
+        if (!proc_) {
+            auto q = opt_.quality ? VTOpticalFlowConfigurationQualityPrioritizationQuality
+                                  : VTOpticalFlowConfigurationQualityPrioritizationNormal;
+            cfg_ = [[VTOpticalFlowConfiguration alloc] initWithFrameWidth:fw_ frameHeight:fh_ qualityPrioritization:q
+                                                                  revision:VTOpticalFlowConfiguration.defaultRevision];
+            if (!cfg_) { err = "VTOpticalFlow rejected the flow size"; return false; }
+            if (![cfg_.frameSupportedPixelFormats containsObject:@(kCVPixelFormatType_64RGBAHalf)]) {
+                err = "VTOpticalFlow does not accept RGBA16F on this OS version";
+                return false;
+            }
+            proc_ = [[VTFrameProcessor alloc] init];
+            NSError *e = nil;
+            if (![proc_ startSessionWithConfiguration:cfg_ error:&e]) {
+                err = std::string("VTOpticalFlow startSession failed: ") + (e ? e.description.UTF8String : "unknown");
+                proc_ = nil;
+                return false;
+            }
         }
+        VTOpticalFlowConfiguration *cfg = cfg_;
         srcAttrs = cfg.sourcePixelBufferAttributes;
         NSDictionary *da = cfg.destinationPixelBufferAttributes;
         const int gw = [da[(id)kCVPixelBufferWidthKey] intValue] ?: fw_;
@@ -496,7 +547,7 @@ private:
                 for (int side = 0; side < 2; side++) {
                     BMParams bp{uint32_t(lw_[l]), uint32_t(lh_[l]), bw, bh, uint32_t(kBlock),
                                 pass ? 1 : (coarsest ? kCoarseRadius : 2), pass ? 1.0f : 2.0f, opt_.bmLambda,
-                                uint32_t(pass || !coarsest)};
+                                uint32_t(pass || !coarsest), opt_.bmOut};
                     id<MTLTexture> prior = pass ? vec_[side][0][l] : (coarsest ? vec_[side][1][l] : vec_[side][1][l + 1]);
                     [enc setTexture:lum_[side][l] atIndex:0];
                     [enc setTexture:lum_[1 - side][l] atIndex:1];
@@ -553,6 +604,7 @@ private:
     StageTimes times_;
 
     VTFrameProcessor *proc_ = nil;
+    VTOpticalFlowConfiguration *cfg_ = nil;
     VTFrameProcessorOpticalFlow *flowObj_ = nil;
     CVPixelBufferPoolRef framePool_ = nullptr, smallPool_ = nullptr;
     CVPixelBufferRef fwd_ = nullptr, bwd_ = nullptr, smallA_ = nullptr, smallB_ = nullptr;

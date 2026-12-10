@@ -10,10 +10,12 @@
 --   alt+p  cycle     next preset (off -> fast -> balanced -> quality)
 --   alt+o  toggle    off <-> last preset
 --   alt+s  status    show status for 4 s; again while shown to keep it on; again to hide
+--   alt+d  debug     debug view: off -> motion colours -> synthesis decision
 -- State for other programs: property user-data/mfi (preset, active, reason, ...).
 -- Messages (for input.conf or other programs over IPC):
 --   script-message mfi-preset <off|fast|balanced|quality>
 --   script-message mfi-fps <0|60|120|...>      0 = display refresh rate
+--   script-message mfi-debug <0|1|2>
 --
 -- Options: ~~/script-opts/mfi.conf (see mpv/mfi.conf), or
 -- --script-opts=mfi-preset=fast,...
@@ -30,12 +32,22 @@ local opts = {
     max_src_fps = 40,           -- no interpolation above this source rate (48/50/60 fps video)
     max_pixels = 1920 * 1080,   -- videos above this size use large_preset
     large_preset = "off",       -- preset for videos above max_pixels
-    scene = 0.12,               -- scene-cut threshold; 0 disables
+    scene = 0.03,               -- scene-cut threshold; 0 disables
     occ = 1.5,                  -- occlusion tolerance in pixels
     vpy = "~~/vapoursynth/mfi.vpy",
     buffered_frames = 8,
     concurrent_frames = 4,
+    -- Tuning (empty = engine default), see mpv/mfi.conf
+    cell = "",
+    refine = "",
+    refine_full = "",
+    match = "",
+    lambda = "",
+    bm_out = "",
+    zero = "",
 }
+local TUNING = {"cell", "refine", "refine_full", "match", "lambda", "bm_out", "zero"}
+local DEBUG_LABELS = {[0] = "끔", [1] = "움직임 색", [2] = "합성 판단 (초록 양쪽, 빨강 앞 프레임, 파랑 뒤 프레임)"}
 
 local PRESETS = {
     {name = "off", label = "끄기"},
@@ -65,6 +77,7 @@ local state = {
     decision = nil,             -- {preset, src, target, w, h} when interpolating
     why = "",                   -- reason when not interpolating
     status_on = false,
+    debug = 0,                  -- 0 picture, 1 motion colours, 2 synthesis decision; not remembered
 }
 
 -- Remembered choices -------------------------------------------------------
@@ -103,6 +116,20 @@ end
 
 -- Decision and filter -----------------------------------------------------
 
+-- Target as a simple multiple of the source (p/q, q <= 5) when one lies
+-- within 0.5 %: 23.976 -> 60 becomes 59.94 (x5/2), -> 120 becomes 119.88 (x5).
+-- Source frames then pass through untouched and each pair needs fewer
+-- synthesized frames; video-sync=display-resample absorbs the 0.1 %.
+-- Same rule as _snap() in mfi.vpy.
+local function snap(src, target)
+    local r = target / src
+    for q = 1, 5 do
+        local p = math.floor(r * q + 0.5)
+        if p > q and math.abs(p / q - r) <= 0.005 * r then return src * p / q end
+    end
+    return target
+end
+
 local function decide()
     local p = preset_by_name(state.preset)
     if p.name == "off" then return nil, "프리셋이 끄기입니다" end
@@ -118,6 +145,8 @@ local function decide()
     local auto = target <= 0
     if auto then target = mp.get_property_number("display-fps") or 0 end
     if target <= 0 then target = 60 end
+    local asked = target
+    target = snap(src, target)
     if target <= src * 1.05 then
         return nil, string.format("목표 %.3f fps가 원본 %.3f fps보다 충분히 높지 않습니다", target, src)
     end
@@ -128,7 +157,7 @@ local function decide()
         end
         p = lp
     end
-    return {preset = p, src = src, target = target, auto = auto, w = w, h = h}
+    return {preset = p, src = src, target = target, asked = asked, auto = auto, w = w, h = h}
 end
 
 local function len_escape(s)  -- mpv option value escape: %<bytes>%<text>
@@ -143,7 +172,11 @@ local function filter_string(d)
         "quality=" .. d.preset.quality,
         "scene=" .. opts.scene,
         "occ=" .. opts.occ,
+        "debug=" .. state.debug,
     }, ";")
+    for _, k in ipairs(TUNING) do
+        if tostring(opts[k]) ~= "" then data = data .. ";" .. k .. "=" .. tostring(opts[k]) end
+    end
     local path = mp.command_native({"expand-path", opts.vpy})
     return string.format("@mfi:vapoursynth=file=%s:buffered-frames=%d:concurrent-frames=%d:user-data=%s",
         len_escape(path), opts.buffered_frames, opts.concurrent_frames, len_escape(data))
@@ -209,11 +242,15 @@ local function status_text()
     local d = state.decision
     if d then
         local used = d.preset ~= p and ("  큰 영상 규칙으로 " .. preset_title(d.preset)) or ""
-        lines[#lines + 1] = string.format("보간 중: %.3f → %.3f fps%s  (%dx%d)%s", d.src, d.target,
-            d.auto and " (화면 주사율)" or "", d.w, d.h, used)
+        local why = d.auto and "화면 주사율" or "지정"
+        if math.abs(d.asked - d.target) > 0.001 then
+            why = string.format("%s %.3f을 원본의 %g배로 맞춤", why, d.asked, d.target / d.src)
+        end
+        lines[#lines + 1] = string.format("보간 중: %.3f → %.3f fps (%s)  %dx%d%s", d.src, d.target, why, d.w, d.h, used)
     else
         lines[#lines + 1] = "보간 안 함: " .. state.why
     end
+    if state.debug ~= 0 then lines[#lines + 1] = "디버그 보기: " .. DEBUG_LABELS[state.debug] end
     local out = mp.get_property_number("estimated-vf-fps")
     lines[#lines + 1] = string.format("출력 %s fps · 프레임 누락 %d · 늦은 프레임 %d",
         out and string.format("%.2f", out) or "-",
@@ -267,6 +304,12 @@ end
 local function set_fps(v)
     state.fps = tonumber(v) or 0
     save_state()
+    apply()
+    show_status()
+end
+
+local function set_debug(v)
+    state.debug = (tonumber(v) or 0) % 3
     apply()
     show_status()
 end
@@ -342,6 +385,8 @@ mp.add_key_binding("alt+s", "status", function()
 end)
 mp.register_script_message("mfi-preset", set_preset)
 mp.register_script_message("mfi-fps", set_fps)
+mp.register_script_message("mfi-debug", set_debug)
+mp.add_key_binding("alt+d", "debug", function() set_debug(state.debug + 1) end)
 
 -- A filter can fail after it was added (bad script path, plugin error);
 -- mpv then disables it and logs this line.

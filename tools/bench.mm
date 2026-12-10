@@ -73,6 +73,7 @@ int main(int argc, char **argv) {
 
         std::string err;
         std::unique_ptr<Engine> eng;
+        const double tInit = now_ms();
         if (engine == "vt") {
             eng = make_vt_engine(w, h, quality, err);
         } else {
@@ -80,9 +81,23 @@ int main(int argc, char **argv) {
             fo.motion = engine == "bm" ? 1 : 0;
             fo.quality = quality;
             fo.refine = refine;
+            if (const char *z = getenv("MFI_ZERO")) fo.zero = float(atof(z));  // A/B the zero-vector candidate
             eng = make_flow_engine(w, h, fo, err);
         }
         if (!eng) { fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+        const double initMs = now_ms() - tInit;
+        // mpv recreates the filter on every seek: time a second engine too.
+        double reinitMs = 0;
+        if (engine != "vt") {
+            FlowOptions fo;
+            fo.motion = engine == "bm" ? 1 : 0;
+            fo.quality = quality;
+            eng.reset();
+            const double t = now_ms();
+            eng = make_flow_engine(w, h, fo, err);
+            reinitMs = now_ms() - t;
+            if (!eng) { fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+        }
         MetalColor color;
         if (!color.ok()) { fprintf(stderr, "color: %s\n", color.error().c_str()); return 1; }
 
@@ -143,6 +158,7 @@ int main(int argc, char **argv) {
         const double n = pairs;
         printf("%dx%d engine=%s quality=%d refine=%d phases/pair=%d pairs=%d (ms per pair)\n", w, h, engine.c_str(),
                quality, refine, nph, pairs);
+        printf("  engine init    %7.2f  (again after release: %.2f)\n", initMs, reinitMs);
         printf("  yuv->rgba      %7.2f\n", sumTo / n);
         printf("  engine total   %7.2f  (downscale %.2f, flow %.2f, refine gpu %.2f, synth gpu %.2f)\n", sum.total / n,
                sum.downscale / n, sum.flow / n, sum.refineGpu / n, sum.synthGpu / n);

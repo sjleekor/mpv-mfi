@@ -252,7 +252,6 @@ kernel void synth_linear(texture2d<half, access::sample> i0 [[texture(0)]],
 // ---------------------------------------------------------------------------
 
 // Keep float2 members at 8-byte offsets: the host mirrors use float[2].
-constexpr sampler kLinearG(coord::normalized, address::clamp_to_edge, filter::linear);
 
 struct RefineParams {
     uint  width;      // frame size
@@ -341,7 +340,7 @@ kernel void refine_up(texture2d<half, access::sample> base [[texture(0)]],
     const float2 inv = 1.0f / size;
     const float2 p = min((float2(gid) + 0.5f) * rp.cell, size - 0.5f);
     const float2 g = float2(prior.get_width(), prior.get_height());
-    const float2 f0 = prior.sample(kLinearG, p / (rp.priorCell * g)).xy * rp.priorScale;
+    const float2 f0 = prior.sample(kLinear, p / (rp.priorCell * g)).xy * rp.priorScale;
     const float2 f = lk_refine(base, other, p, f0, inv, rp.iters);
     out.write(float4(f, 0.0f, 0.0f), gid);
 }
@@ -353,14 +352,13 @@ struct SplatParams {
     uint  gh;
     float cell;       // frame pixels per cell
     float tau;        // fraction of the flow to travel
-    float2 unused;
     float occK;       // 1 / sigma^2 of the consistency error
 };
 
 
 // Refined flows live on the splat grid, already in frame pixels.
 static inline float2 flow_px(texture2d<float, access::sample> f, float2 p, constant SplatParams &sp) {
-    return f.sample(kLinearG, p / (float2(sp.gw, sp.gh) * sp.cell)).xy;
+    return f.sample(kLinear, p / (float2(sp.gw, sp.gh) * sp.cell)).xy;
 }
 
 kernel void splat(texture2d<float, access::sample> fs [[texture(0)]],  // refined flow of the source frame
@@ -431,9 +429,18 @@ struct SplatSynthParams {
     float covLo;      // coverage below this: frame not visible here
     float covHi;      // coverage above this: frame fully visible
     float matchK;     // 1 / sigma^2 of the two-sided match cost (luma, 0..1)
+    uint  debug;      // 0 = picture, 1 = motion colours, 2 = synthesis decision
+    float zero;       // >= 0: also try the zero vector at every pixel, if better by this much; < 0: off
 };
 
-constexpr sampler kLinearF(coord::normalized, address::clamp_to_edge, filter::linear);
+// Motion as colour: hue = direction, saturation = length (full at 32 px).
+static inline float3 flow_colour(float2 f) {
+    const float h = (atan2(f.y, f.x) / (2.0f * M_PI_F)) + 0.5f;
+    const float sat = min(length(f) / 32.0f, 1.0f);
+    const float3 rgb = clamp(abs(fract(h + float3(0.0f, 2.0f / 3.0f, 1.0f / 3.0f)) * 6.0f - 3.0f) - 1.0f, 0.0f, 1.0f);
+    return mix(float3(1.0f), rgb, sat);
+}
+
 
 static inline float luma_at(texture2d<half, access::sample> t, float2 p, float2 size) {
     return dot(float3(t.sample(kLinear, p / size).rgb), float3(0.25f, 0.5f, 0.25f));
@@ -490,16 +497,25 @@ kernel void synth_splat(texture2d<half, access::sample> i0 [[texture(0)]],
             if (cost < best) { best = cost; b0 = p0; b1 = p1; }
         }
     }
+    // A static overlay (logo, subtitle) sits among moving content, and its
+    // pixels get the content's vectors. The zero vector, tried last so that
+    // ties keep the flow, keeps them in place.
+    if (sp.zero >= 0.0f) {
+        const float cost = match_cost(i0, i1, p, p, size) + sp.zero;
+        if (cost < best) { best = cost - sp.zero; b0 = p; b1 = p; }
+    }
     const float alpha = best < 1e8f ? exp(-best * best * sp.matchK) : 0.0f;
 
     float3 c = float3(0.0f);
+    float2 motion = b1 - b0;  // for debug views
+    float side1 = 0.5f;       // fallback: share taken from frame 1
     if (alpha > 0.0f) {
         c = alpha * ((1.0f - t) * sample_cubic(i0, b0, size).rgb + t * sample_cubic(i1, b1, size).rgb);
     }
     if (alpha < 1.0f) {
         // Step 2: one-sided fallback.
-        const float4 A = pa.sample(kLinearF, p / size);
-        const float4 B = pb.sample(kLinearF, p / size);
+        const float4 A = pa.sample(kLinear, p / size);
+        const float4 B = pb.sample(kLinear, p / size);
         const float2 p0 = p - t * A.xy;
         const float2 p1 = p - (1.0f - t) * B.xy;
         const float4 c0 = sample_cubic(i0, p0, size);
@@ -510,6 +526,16 @@ kernel void synth_splat(texture2d<half, access::sample> i0 [[texture(0)]],
         w0 += floor_w * (1.0f - t);
         w1 += floor_w * t;
         c += (1.0f - alpha) * (w0 * c0.rgb + w1 * c1.rgb) / (w0 + w1);
+        side1 = w1 / (w0 + w1);
+        if (alpha < 0.5f) motion = side1 < 0.5f ? A.xy : -B.xy;
+    }
+    if (sp.debug == 1) {
+        c = flow_colour(motion);
+    } else if (sp.debug == 2) {
+        // green: both frames agree; red: frame 0 only; blue: frame 1 only.
+        const float3 d = alpha * float3(0.0f, 1.0f, 0.0f) +
+                         (1.0f - alpha) * ((1.0f - side1) * float3(1.0f, 0.0f, 0.0f) + side1 * float3(0.0f, 0.3f, 1.0f));
+        c = 0.35f * dot(c, float3(0.25f, 0.5f, 0.25f)) + 0.65f * d;
     }
     out.write(half4(half3(c), 1.0h), gid);
 }
@@ -556,6 +582,7 @@ struct BMParams {
     float priorScale; // prior vector -> this level (2 from the coarser level, 1 same level)
     float lambda;     // cost per pixel of distance from the predictor
     uint  usePrior;   // 0: no prior (coarsest level, first pass)
+    float outCost;    // cost of a window pixel whose match falls outside the frame (FlowOptions::bmOut)
 };
 
 // One SIMD group (32 lanes) per block, four blocks per threadgroup. The
@@ -568,12 +595,15 @@ constant int kBMMaxS = kBMWin + 2 * kBMMaxR;
 // enters or leaves at the frame edge has no match; a fixed cost (about 15
 // times a true match, below a wrong one in texture) lets the predicted
 // vector win there instead of a false match against the clamped edge.
-// Chosen on tools/eval.sh: 0.005..0.12 tried, small values let vectors
-// that point off-frame win far too often.
-constant float kBMOut = 0.045f;
+// It also stands for "no match": where content leaves or enters, the best
+// in-frame candidate is a false match, and a higher cost lets it win. The
+// default 0.045 is a trade-off (docs/plan.md): real footage with content
+// leaving the frame wants more (stairs: 0.10 gives +2.9 dB), the synthetic
+// fast pan wants less (0.10 gives -6 dB). Tried and dropped: a cost relative
+// to the candidate's in-frame SAD, and a cost that grows per level.
 
-static inline float bm_pix(float a, float b) {
-    return a < 0.0f ? 0.0f : (b < 0.0f ? kBMOut : fabs(a - b));
+static inline float bm_pix(float a, float b, float outCost) {
+    return a < 0.0f ? 0.0f : (b < 0.0f ? outCost : fabs(a - b));
 }
 
 static inline float bm_read(texture2d<half, access::read> t, int2 q, int2 hi) {
@@ -598,7 +628,13 @@ kernel void bm_search(texture2d<half, access::read> base [[texture(0)]],    // f
     if (idx >= bp.bw * bp.bh) return;  // whole SIMD group
     const uint2 gid = uint2(idx % bp.bw, idx / bp.bw);
     const int2 hi = int2(bp.width, bp.height) - 1;
-    const int2 org = int2(gid * bp.block) - (kBMWin - int(bp.block)) / 2;
+    // A block that would hang past the right or bottom edge (the level size is
+    // rarely a multiple of the block size: 1080 rows give 67.5 blocks at 540)
+    // is moved back inside. Half off-frame, its few valid rows made every
+    // vector that points across the edge pay outCost on most of the window, so
+    // a false in-frame match won and spread down the pyramid.
+    const int2 bstart = min(int2(gid * bp.block), max(int2(bp.width, bp.height) - int(bp.block), int2(0)));
+    const int2 org = bstart - (kBMWin - int(bp.block)) / 2;
     for (uint i = lane; i < uint(kBMWin * kBMWin); i += 32)
         baseW[sg][i] = bm_read(base, org + int2(i % kBMWin, i / kBMWin), hi);
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -621,7 +657,7 @@ kernel void bm_search(texture2d<half, access::read> base [[texture(0)]],    // f
         const int2 v = int2(cand);
         float sad = 0.0f;
         for (int i = 0; i < kBMWin * kBMWin; i++) {
-            sad += bm_pix(baseW[sg][i], bm_read(other, org + int2(i % kBMWin, i / kBMWin) + v, hi));
+            sad += bm_pix(baseW[sg][i], bm_read(other, org + int2(i % kBMWin, i / kBMWin) + v, hi), bp.outCost);
         }
         cost = sad + bm_lambda(cand, pred, bp.lambda);
     }
@@ -645,7 +681,7 @@ kernel void bm_search(texture2d<half, access::read> base [[texture(0)]],    // f
         float sad = 0.0f;
         for (int y = 0; y < kBMWin; y++)
             for (int x = 0; x < kBMWin; x++)
-                sad += bm_pix(baseW[sg][y * kBMWin + x], otherW[sg][(y + dy) * S + x + dx]);
+                sad += bm_pix(baseW[sg][y * kBMWin + x], otherW[sg][(y + dy) * S + x + dx], bp.outCost);
         const float2 v = centre + float2(dx - R, dy - R);
         const float c = sad + bm_lambda(v, pred, bp.lambda);
         if (c < bestCost) { bestCost = c; best = v; }
