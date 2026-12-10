@@ -1,6 +1,6 @@
 // Stage timing benchmark for the interpolation engines, without mpv.
 //
-//   build/mfi_bench <width> <height> [phases=2] [pairs=40] [engine=flow] [quality=0] [refine=3]
+//   build/mfi_bench <width> <height> [phases=2] [pairs=40] [engine=flow|bm|vt] [quality=0] [refine=3]
 //
 // Runs the plugin's per-pair work on synthetic 8-bit 4:2:0 frames:
 // one YUV -> RGBA16F conversion (the new source frame), one engine call
@@ -60,7 +60,7 @@ Frame make_frame(int w, int h, int k) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 3) {
-            fprintf(stderr, "usage: %s <width> <height> [phases=2] [pairs=40] [engine=flow] [quality=0] [refine=3]\n", argv[0]);
+            fprintf(stderr, "usage: %s <width> <height> [phases=2] [pairs=40] [engine=flow|bm|vt] [quality=0] [refine=3]\n", argv[0]);
             return 2;
         }
         const int w = atoi(argv[1]), h = atoi(argv[2]);
@@ -77,6 +77,7 @@ int main(int argc, char **argv) {
             eng = make_vt_engine(w, h, quality, err);
         } else {
             FlowOptions fo;
+            fo.motion = engine == "bm" ? 1 : 0;
             fo.quality = quality;
             fo.refine = refine;
             eng = make_flow_engine(w, h, fo, err);

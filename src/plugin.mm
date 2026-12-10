@@ -1,10 +1,11 @@
 // VapourSynth plugin "mfi": frame-rate conversion for mpv on Apple silicon.
 //
-//   core.mfi.Interpolate(clip, num=60, den=1, engine="flow", quality=0, scene=0.12, occ=1.5, mode=0)
+//   core.mfi.Interpolate(clip, num=60, den=1, engine="flow", quality=0, scene=0.12, occ=1.5, mode=0, motion="vt")
 //
-// engine: "flow" = VTOpticalFlow motion + our Metal synthesis (default); occ and mode apply here only
+// engine: "flow" = our Metal synthesis (default); occ, mode and motion apply here only
 //         "vt"   = VideoToolbox VTFrameRateConversion (motion and synthesis by Apple)
-// mode:   0 = flow projection (forward splatting, default), 1 = linear flow approximation
+// motion: "vt" = VTOpticalFlow (Apple's ML flow, default), "bm" = our block matching
+// mode:   0 = flow projection (forward splatting, default), 1 = linear flow approximation (motion="vt" only)
 //
 // Output frame n sits at source position n * (in_fps / out_fps). When that
 // position falls on a source frame the source is passed through untouched;
@@ -324,6 +325,9 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
         double occ = vsapi->mapGetFloat(in, "occ", 0, &err);
         if (err) occ = FlowOptions().occSigma;
         if (!(occ > 0)) return fail("occ must be positive");
+        const char *motionName = vsapi->mapGetData(in, "motion", 0, &err);
+        const std::string motion = err ? "vt" : motionName;
+        if (motion != "vt" && motion != "bm") return fail("motion must be \"vt\" or \"bm\"");
 
         std::string emsg;
         if (engine == "vt") {
@@ -333,6 +337,7 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
             fo.quality = quality;
             fo.occSigma = float(occ);
             fo.mode = mode;
+            fo.motion = motion == "bm" ? 1 : 0;
             d->engine = make_flow_engine(vi->width, vi->height, fo, emsg);
         } else {
             return fail("unknown engine '" + engine + "' (available: vt, flow)");
@@ -363,6 +368,6 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI
     vspapi->configPlugin("local.mfi", "mfi", "Frame interpolation for Apple silicon (VideoToolbox / Metal)",
                          VS_MAKE_VERSION(0, 1), VAPOURSYNTH_API_VERSION, 0, plugin);
     vspapi->registerFunction("Interpolate",
-                             "clip:vnode;num:int:opt;den:int:opt;engine:data:opt;quality:int:opt;scene:float:opt;occ:float:opt;mode:int:opt;",
+                             "clip:vnode;num:int:opt;den:int:opt;engine:data:opt;quality:int:opt;scene:float:opt;occ:float:opt;mode:int:opt;motion:data:opt;",
                              "clip:vnode;", create, nullptr, plugin);
 }

@@ -513,3 +513,145 @@ kernel void synth_splat(texture2d<half, access::sample> i0 [[texture(0)]],
     }
     out.write(half4(half3(c), 1.0h), gid);
 }
+
+// ---------------------------------------------------------------------------
+// Motion source B: hierarchical block matching (motion="bm").
+//
+// Luma pyramid of both frames (bm_luma, bm_down). From the coarsest level
+// down, each 8x8 block picks the best of a few candidate vectors (zero, the
+// coarser level's vector at the block and its four neighbours) and then
+// searches all integer vectors within a small radius of it (bm_search). A
+// second pass at the same level takes the neighbours' results as candidates,
+// which spreads good vectors across flat areas (3DRS-style). The cost is
+// the SAD of a 12x12 window around the block plus lambda per pixel of
+// distance from the block's own predictor. The level-0 vectors are integers;
+// refine_up turns them into sub-pixel flow on the 4-pixel grid.
+
+kernel void bm_luma(texture2d<half, access::read> src [[texture(0)]],
+                    texture2d<half, access::write> dst [[texture(1)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    const float3 c = float3(src.read(gid).rgb);
+    dst.write(half4(half(dot(c, float3(0.25f, 0.5f, 0.25f)))), gid);
+}
+
+kernel void bm_down(texture2d<half, access::read> src [[texture(0)]],
+                    texture2d<half, access::write> dst [[texture(1)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    const uint2 hi = uint2(src.get_width() - 1, src.get_height() - 1);
+    const uint2 p = gid * 2;
+    const float s = float(src.read(min(p, hi)).r) + float(src.read(min(p + uint2(1, 0), hi)).r) +
+                    float(src.read(min(p + uint2(0, 1), hi)).r) + float(src.read(min(p + uint2(1, 1), hi)).r);
+    dst.write(half4(half(0.25f * s)), gid);
+}
+
+struct BMParams {
+    uint  width;      // level size
+    uint  height;
+    uint  bw;         // block grid
+    uint  bh;
+    uint  block;      // block size and spacing in level pixels
+    int   radius;     // full search radius around the best candidate
+    float priorScale; // prior vector -> this level (2 from the coarser level, 1 same level)
+    float lambda;     // cost per pixel of distance from the predictor
+    uint  usePrior;   // 0: no prior (coarsest level, first pass)
+};
+
+// One SIMD group (32 lanes) per block, four blocks per threadgroup. The
+// block's 12x12 window of the base frame and the search area of the other
+// frame sit in threadgroup memory; lanes split the candidate vectors.
+constant int kBMWin = 12;           // 8x8 block plus 2 pixels on each side
+constant int kBMMaxR = 8;
+constant int kBMMaxS = kBMWin + 2 * kBMMaxR;
+// Cost of a window pixel whose match falls outside the frame. Content that
+// enters or leaves at the frame edge has no match; a fixed cost (about 15
+// times a true match, below a wrong one in texture) lets the predicted
+// vector win there instead of a false match against the clamped edge.
+// Chosen on tools/eval.sh: 0.005..0.12 tried, small values let vectors
+// that point off-frame win far too often.
+constant float kBMOut = 0.045f;
+
+static inline float bm_pix(float a, float b) {
+    return a < 0.0f ? 0.0f : (b < 0.0f ? kBMOut : fabs(a - b));
+}
+
+static inline float bm_read(texture2d<half, access::read> t, int2 q, int2 hi) {
+    return any(q < 0) || any(q > hi) ? -1.0f : float(t.read(uint2(q)).r);
+}
+
+static inline float bm_lambda(float2 v, float2 pred, float lambda) {
+    return lambda * (fabs(v.x - pred.x) + fabs(v.y - pred.y));
+}
+
+kernel void bm_search(texture2d<half, access::read> base [[texture(0)]],    // frame the vectors start in
+                      texture2d<half, access::read> other [[texture(1)]],   // frame they point into
+                      texture2d<float, access::read> prior [[texture(2)]],  // coarser or same level vectors
+                      texture2d<float, access::write> out [[texture(3)]],
+                      constant BMParams &bp [[buffer(0)]],
+                      uint tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float baseW[4][kBMWin * kBMWin];
+    threadgroup float otherW[4][kBMMaxS * kBMMaxS];
+    const uint idx = tg * 4 + sg;
+    if (idx >= bp.bw * bp.bh) return;  // whole SIMD group
+    const uint2 gid = uint2(idx % bp.bw, idx / bp.bw);
+    const int2 hi = int2(bp.width, bp.height) - 1;
+    const int2 org = int2(gid * bp.block) - (kBMWin - int(bp.block)) / 2;
+    for (uint i = lane; i < uint(kBMWin * kBMWin); i += 32)
+        baseW[sg][i] = bm_read(base, org + int2(i % kBMWin, i / kBMWin), hi);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Candidates: lane 0 zero, lanes 1..5 the prior at the block and its neighbours.
+    float2 pred = 0.0f;
+    float2 cand = 0.0f;
+    uint nc = 1;
+    if (bp.usePrior) {
+        nc = 6;
+        const int2 pg = int2(prior.get_width(), prior.get_height()) - 1;
+        const int2 pc = clamp(int2(floor((float2(gid) + 0.5f) / bp.priorScale)), int2(0), pg);
+        pred = round(prior.read(uint2(pc)).xy * bp.priorScale);
+        const int2 off[6] = {int2(0, 0), int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
+        if (lane >= 1 && lane < 6)
+            cand = round(prior.read(uint2(clamp(pc + off[lane], int2(0), pg))).xy * bp.priorScale);
+    }
+    float cost = INFINITY;
+    if (lane < nc) {
+        const int2 v = int2(cand);
+        float sad = 0.0f;
+        for (int i = 0; i < kBMWin * kBMWin; i++) {
+            sad += bm_pix(baseW[sg][i], bm_read(other, org + int2(i % kBMWin, i / kBMWin) + v, hi));
+        }
+        cost = sad + bm_lambda(cand, pred, bp.lambda);
+    }
+    float m = simd_min(cost);
+    uint who = simd_min(cost == m ? lane : 64u);
+    const float2 centre = simd_shuffle(cand, ushort(who));
+
+    // Full search within the radius around the best candidate.
+    const int R = min(bp.radius, kBMMaxR);
+    const int S = kBMWin + 2 * R;
+    const int2 ro = org + int2(centre) - R;
+    for (int i = int(lane); i < S * S; i += 32)
+        otherW[sg][i] = bm_read(other, ro + int2(i % S, i / S), hi);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float bestCost = m;
+    float2 best = centre;
+    const int D = 2 * R + 1;
+    for (int k = int(lane); k < D * D; k += 32) {
+        const int dx = k % D, dy = k / D;  // offsets into the search area, R = no move
+        if (dx == R && dy == R) continue;
+        float sad = 0.0f;
+        for (int y = 0; y < kBMWin; y++)
+            for (int x = 0; x < kBMWin; x++)
+                sad += bm_pix(baseW[sg][y * kBMWin + x], otherW[sg][(y + dy) * S + x + dx]);
+        const float2 v = centre + float2(dx - R, dy - R);
+        const float c = sad + bm_lambda(v, pred, bp.lambda);
+        if (c < bestCost) { bestCost = c; best = v; }
+    }
+    m = simd_min(bestCost);
+    who = simd_min(bestCost == m ? lane : 64u);
+    best = simd_shuffle(best, ushort(who));
+    if (lane == 0) out.write(float4(best, 0.0f, 0.0f), gid);
+}

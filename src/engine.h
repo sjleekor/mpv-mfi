@@ -11,7 +11,7 @@
 // Wall-clock / GPU time of the last interpolate() call, in milliseconds.
 struct StageTimes {
     double downscale = 0;   // CPU wall, includes GPU wait
-    double flow = 0;        // CPU wall of the VideoToolbox call
+    double flow = 0;        // VTOpticalFlow: CPU wall of the call; block matching: GPU time
     double refineGpu = 0;   // GPU time of flow refinement
     double synthGpu = 0;    // GPU time of projection and synthesis, all phases
     double total = 0;       // CPU wall of the whole call
@@ -40,6 +40,7 @@ public:
 std::unique_ptr<Engine> make_vt_engine(int width, int height, int quality, std::string &err);
 
 struct FlowOptions {
+    int motion = 0;          // motion source: 0 = VTOpticalFlow, 1 = block matching on Metal
     int quality = 0;         // VTOpticalFlow quality prioritization: 0 = normal, 1 = quality
     float occSigma = 1.5f;   // forward-backward consistency tolerance in frame pixels
     int mode = 0;            // 0 = flow projection (splatting), 1 = linear flow approximation
@@ -47,6 +48,7 @@ struct FlowOptions {
     int refine = 3;          // Lucas-Kanade refinement steps per grid cell (0 = off)
     int refineFull = 2;      // frames above 1080p: steps at full size after the scaled-down pass
     float matchSigma = 0.03f;  // two-sided luma match tolerance before falling back to one side
+    float bmLambda = 0.3f;   // block matching: cost per pixel of distance from the predicted vector
 };
-// Engine with VTOpticalFlow motion and Metal synthesis (see flow_engine.mm).
+// Engine with VTOpticalFlow or block-matching motion and Metal synthesis (see flow_engine.mm).
 std::unique_ptr<Engine> make_flow_engine(int width, int height, const FlowOptions &opt, std::string &err);

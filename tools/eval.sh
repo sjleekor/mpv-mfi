@@ -21,6 +21,15 @@
 #   scene occl  the image panned at (240, 0) px/s through the textured band,
 #               plus a 480x360 negated patch of it moving at (-240, 0) px/s,
 #               which covers and uncovers 20 px of background per input frame
+#   scene fast  2 s horizontal pan at 1440 px/s (60 px per input frame)
+#   scene zoom  4 s zoom into the image centre, 10 %/s (up to about 5 px per
+#               input frame at the edges)
+#   scene rot   4 s rotation about the centre, 0.15 rad/s (about 6 px per
+#               input frame at the corners)
+#               Both resample the image, so they use a blurred copy and
+#               render at twice the size: the raw fractal has detail finer
+#               than a pixel, and resampling it aliases differently at every
+#               angle or scale, which no motion can predict.
 #   scene pan4k, occl4k  the same idea at 3840x2160 for 2 s (lossless 4K is
 #               large), cut from the same image: pan at (480, 240) px/s; the
 #               background moves at (480, 0) px/s and a 960x720 patch at
@@ -29,7 +38,7 @@
 #   tools/eval.sh <work-dir>
 #   SCENES="occl" METHODS="mfi_vt mfi_flow" tools/eval.sh <work-dir>
 #
-# Methods: repeat blend ffmpeg_mci mvtools mfi_vt mfi_vt_q mfi_flow mfi_flow_q
+# Methods: repeat blend ffmpeg_mci mvtools mfi_vt mfi_vt_q mfi_flow mfi_flow_q mfi_bm
 # Extra environment (e.g. MFI_OCC=2) is passed through to the mfi methods.
 #
 # Needs: ffmpeg, mpv with VapourSynth, build/libmfi.dylib. mvtools needs the
@@ -43,6 +52,8 @@ METHODS=(${=METHODS:-repeat blend ffmpeg_mci mvtools mfi_vt mfi_vt_q mfi_flow mf
 mkdir -p "$W"
 cd "$W"
 export MFI_PLUGIN="$ROOT/build/libmfi.dylib" MFI_FPS=60 MFI_MAX_PIXELS=1e12
+# The scenes have no cuts, and the detector mistakes the fast pan for one.
+export MFI_SCENE=${MFI_SCENE:-0}
 
 if [[ ! -f deep.png ]]; then
   ffmpeg -v error -y -f lavfi -i "mandelbrot=s=5120x2880:maxiter=2000:outer=normalized_iteration_count:start_x=-0.743643887037158704752191506114774:start_y=0.131825904205311970493132056385139:start_scale=0.0008:end_scale=0.0008" \
@@ -55,11 +66,22 @@ PAN="crop=1920:1080:x='200.25+t*240':y='1950.25-t*240'"
 BG="crop=1920:1080:x='200.25+t*240':y=900"
 PAN4K="crop=3840:2160:x='100.25+t*480':y='100.25+t*240'"
 BG4K="crop=3840:2160:x='100.25+t*480':y=360"
-duration() { [[ $1 == *4k ]] && echo 2 || echo 8; }
+duration() {
+  case $1 in
+    *4k|fast) echo 2 ;;
+    zoom|rot) echo 4 ;;
+    *) echo 8 ;;
+  esac
+}
 render() {  # $1 scene, $2 fps, $3 output
   [[ -f $3 ]] && return
   local enc=(-c:v libx264 -qp 0 -preset ultrafast -colorspace bt709 -t $(duration $1))
   case $1 in
+    fast) ffmpeg -v error -y -loop 1 -framerate $2 -i deep.png -vf "crop=1920:1080:x='100.25+t*1440':y=900,format=yuv420p" $enc $3 ;;
+    zoom) ffmpeg -v error -y -loop 1 -framerate $2 -i deep.png \
+            -vf "gblur=sigma=1.2,scale=w='trunc(3840*exp(0.1*t)/2)*2':h=-2:eval=frame:flags=bicubic,crop=3840:2160,scale=1920:1080:flags=area,format=yuv420p" $enc $3 ;;
+    rot)  ffmpeg -v error -y -loop 1 -framerate $2 -i deep.png \
+            -vf "gblur=sigma=1.2,rotate=a='0.15*t':ow=3840:oh=2160,scale=1920:1080:flags=area,format=yuv420p" $enc $3 ;;
     pan4k)  ffmpeg -v error -y -loop 1 -framerate $2 -i deep.png -vf "$PAN4K,format=yuv420p" $enc $3 ;;
     occl4k) ffmpeg -v error -y -loop 1 -framerate $2 -i deep.png -filter_complex \
               "[0]split[a][b];[a]${BG4K}[bg];[b]crop=960:720:2400:1000,negate[fg];[bg][fg]overlay=x='2900.25-t*480':y=720,format=yuv420p" \
@@ -115,6 +137,7 @@ for s in $SCENES; do
       mfi_vt_q)   MFI_ENGINE=vt MFI_QUALITY=1 mpv_run $s.src24.mkv "$ROOT/mpv/mfi.vpy" $o ;;
       mfi_flow)   MFI_ENGINE=flow mpv_run $s.src24.mkv "$ROOT/mpv/mfi.vpy" $o ;;
       mfi_flow_q) MFI_ENGINE=flow MFI_QUALITY=1 mpv_run $s.src24.mkv "$ROOT/mpv/mfi.vpy" $o ;;
+      mfi_bm)     MFI_ENGINE=flow MFI_MOTION=bm mpv_run $s.src24.mkv "$ROOT/mpv/mfi.vpy" $o ;;
       *) echo "unknown method $m" >&2; exit 1 ;;
     esac
     score $o $s.gt60.mkv "$s/$m" $(( $(duration $s) * 60 - 9 ))

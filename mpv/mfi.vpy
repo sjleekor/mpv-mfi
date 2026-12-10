@@ -9,6 +9,8 @@
 #   MFI_QUALITY  0 = normal (default), 1 = quality.
 #   MFI_OCC      "flow" only: occlusion tolerance in pixels. Default 1.5.
 #   MFI_MODE     "flow" only: 0 = flow projection (default), 1 = linear approximation.
+#   MFI_MOTION   "flow" only: "vt" = VideoToolbox optical flow (default),
+#                "bm" = block matching on Metal.
 #   MFI_SCENE    scene-cut threshold, mean |dY| in [0, 1]; 0 disables. Default 0.12.
 #   MFI_MAX_SRC_FPS  interpolate only sources at or below this frame rate.
 #                Default 40: films and 24/25/30 fps video, not 48/50/60 fps.
@@ -84,6 +86,7 @@ if (
         scene=_env_float("MFI_SCENE", 0.12),
         occ=_env_float("MFI_OCC", 1.5),
         mode=int(_env_float("MFI_MODE", 0)),
+        motion=os.environ.get("MFI_MOTION", "vt"),
     )
 
 clip.set_output()
