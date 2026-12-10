@@ -21,6 +21,10 @@
 #   scene occl  the image panned at (240, 0) px/s through the textured band,
 #               plus a 480x360 negated patch of it moving at (-240, 0) px/s,
 #               which covers and uncovers 20 px of background per input frame
+#   scene pan4k, occl4k  the same idea at 3840x2160 for 2 s (lossless 4K is
+#               large), cut from the same image: pan at (480, 240) px/s; the
+#               background moves at (480, 0) px/s and a 960x720 patch at
+#               (-480, 0) px/s
 #
 #   tools/eval.sh <work-dir>
 #   SCENES="occl" METHODS="mfi_vt mfi_flow" tools/eval.sh <work-dir>
@@ -38,7 +42,7 @@ SCENES=(${=SCENES:-pan occl})
 METHODS=(${=METHODS:-repeat blend ffmpeg_mci mvtools mfi_vt mfi_vt_q mfi_flow mfi_flow_q})
 mkdir -p "$W"
 cd "$W"
-export MFI_PLUGIN="$ROOT/build/libmfi.dylib" MFI_FPS=60
+export MFI_PLUGIN="$ROOT/build/libmfi.dylib" MFI_FPS=60 MFI_MAX_PIXELS=1e12
 
 if [[ ! -f deep.png ]]; then
   ffmpeg -v error -y -f lavfi -i "mandelbrot=s=5120x2880:maxiter=2000:outer=normalized_iteration_count:start_x=-0.743643887037158704752191506114774:start_y=0.131825904205311970493132056385139:start_scale=0.0008:end_scale=0.0008" \
@@ -49,10 +53,17 @@ fi
 # 1199.9999 vs 1200.0 once made one ground-truth frame differ from its input.
 PAN="crop=1920:1080:x='200.25+t*240':y='1950.25-t*240'"
 BG="crop=1920:1080:x='200.25+t*240':y=900"
+PAN4K="crop=3840:2160:x='100.25+t*480':y='100.25+t*240'"
+BG4K="crop=3840:2160:x='100.25+t*480':y=360"
+duration() { [[ $1 == *4k ]] && echo 2 || echo 8; }
 render() {  # $1 scene, $2 fps, $3 output
   [[ -f $3 ]] && return
-  local enc=(-c:v libx264 -qp 0 -preset ultrafast -colorspace bt709 -t 8)
+  local enc=(-c:v libx264 -qp 0 -preset ultrafast -colorspace bt709 -t $(duration $1))
   case $1 in
+    pan4k)  ffmpeg -v error -y -loop 1 -framerate $2 -i deep.png -vf "$PAN4K,format=yuv420p" $enc $3 ;;
+    occl4k) ffmpeg -v error -y -loop 1 -framerate $2 -i deep.png -filter_complex \
+              "[0]split[a][b];[a]${BG4K}[bg];[b]crop=960:720:2400:1000,negate[fg];[bg][fg]overlay=x='2900.25-t*480':y=720,format=yuv420p" \
+              $enc $3 ;;
     pan)  ffmpeg -v error -y -loop 1 -framerate $2 -i deep.png -vf "$PAN,format=yuv420p" $enc $3 ;;
     occl) ffmpeg -v error -y -loop 1 -framerate $2 -i deep.png -filter_complex \
             "[0]split[a][b];[a]${BG}[bg];[b]crop=480:360:3000:1300,negate[fg];[bg][fg]overlay=x='1900.25-t*240':y=360,format=yuv420p" \
@@ -77,14 +88,14 @@ mpv_run() {  # $1 input, $2 script, $3 output
       --ovc=libx264 --ovcopts=qp=0,preset=ultrafast >"$W/$3.log" 2>&1
 }
 
-score() {  # $1 output, $2 ground truth, $3 label. psnr numbers frames from 1.
+score() {  # $1 output, $2 ground truth, $3 label, $4 last frame. psnr numbers frames from 1.
   ffmpeg -v quiet -i $1 -i $2 -lavfi "[0][1]psnr=stats_file=${1:r}.psnr.txt" -f null -
-  awk -v name=$3 '{
+  awk -v name=$3 -v last=$4 '{
       for (i = 1; i <= NF; i++) {
         if ($i ~ /^n:/) { split($i, a, ":"); n = a[2] }
         if ($i ~ /^psnr_avg:/) { split($i, b, ":"); v = (b[2] == "inf") ? 60 : b[2] }
       }
-      if (n > 10 && n <= 471 && (n - 1) % 5 != 0) { s += v; c++; if (mn == "" || v < mn) mn = v }
+      if (n > 10 && n <= last && (n - 1) % 5 != 0) { s += v; c++; if (mn == "" || v < mn) mn = v }
     } END { printf "%-18s mean PSNR %.2f dB   worst frame %.2f dB\n", name, s / c, mn }' ${1:r}.psnr.txt
 }
 
@@ -106,6 +117,6 @@ for s in $SCENES; do
       mfi_flow_q) MFI_ENGINE=flow MFI_QUALITY=1 mpv_run $s.src24.mkv "$ROOT/mpv/mfi.vpy" $o ;;
       *) echo "unknown method $m" >&2; exit 1 ;;
     esac
-    score $o $s.gt60.mkv "$s/$m"
+    score $o $s.gt60.mkv "$s/$m" $(( $(duration $s) * 60 - 9 ))
   done
 done

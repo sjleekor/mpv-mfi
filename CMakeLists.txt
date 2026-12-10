@@ -54,3 +54,16 @@ target_compile_options(mfi PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-paramete
 target_link_libraries(mfi PRIVATE
   "-framework Foundation" "-framework Metal" "-framework CoreVideo"
   "-framework CoreMedia" "-framework VideoToolbox")
+
+# Stage timing benchmark (not installed): cmake --build build --target mfi_bench
+add_executable(mfi_bench EXCLUDE_FROM_ALL
+  tools/bench.mm
+  src/vt_engine.mm
+  src/flow_engine.mm
+  src/metal_color.mm
+  "${SHADER_HDR}")
+target_include_directories(mfi_bench PRIVATE "${CMAKE_BINARY_DIR}/gen" src)
+target_compile_options(mfi_bench PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(mfi_bench PRIVATE
+  "-framework Foundation" "-framework Metal" "-framework CoreVideo"
+  "-framework CoreMedia" "-framework VideoToolbox")

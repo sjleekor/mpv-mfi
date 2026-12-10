@@ -8,9 +8,21 @@
 #include <string>
 #include <vector>
 
+// Wall-clock / GPU time of the last interpolate() call, in milliseconds.
+struct StageTimes {
+    double downscale = 0;   // CPU wall, includes GPU wait
+    double flow = 0;        // CPU wall of the VideoToolbox call
+    double refineGpu = 0;   // GPU time of flow refinement
+    double synthGpu = 0;    // GPU time of projection and synthesis, all phases
+    double total = 0;       // CPU wall of the whole call
+};
+
 class Engine {
 public:
     virtual ~Engine() = default;
+
+    // Stage timings of the last call; nullptr if the engine does not keep them.
+    virtual const StageTimes *times() const { return nullptr; }
 
     // Pixel buffer for an input frame. The caller owns the returned reference.
     virtual CVPixelBufferRef newSourceBuffer() = 0;
@@ -33,6 +45,7 @@ struct FlowOptions {
     int mode = 0;            // 0 = flow projection (splatting), 1 = linear flow approximation
     int cell = 4;            // splat grid cell size in frame pixels
     int refine = 3;          // Lucas-Kanade refinement steps per grid cell (0 = off)
+    int refineFull = 2;      // frames above 1080p: steps at full size after the scaled-down pass
     float matchSigma = 0.03f;  // two-sided luma match tolerance before falling back to one side
 };
 // Engine with VTOpticalFlow motion and Metal synthesis (see flow_engine.mm).

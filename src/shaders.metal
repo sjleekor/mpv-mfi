@@ -127,18 +127,29 @@ kernel void downscale(texture2d<half, access::sample> src [[texture(0)]],
     dst.write(src.sample(kLinear, uv), gid);
 }
 
+// VTOpticalFlow writes into a buffer of a standard size; the flow fills only
+// its top-left part, one cell per flowCell frame pixels, and the rest is
+// padding. Values are in cells. vt_flow() maps a frame position onto the
+// valid part and returns frame pixels.
+static inline float2 vt_flow(texture2d<half, access::sample> f, float2 p, float2 size, float2 flowCell) {
+    const float2 g = float2(f.get_width(), f.get_height());
+    const float2 cells = p / flowCell;                       // cell coordinates
+    const float2 hi = min(size / flowCell, g) - 0.5f;        // last valid cell centre
+    const float2 uv = clamp(cells, 0.5f, hi) / g;
+    return float2(f.sample(kLinear, uv).xy) * flowCell;
+}
+
 struct SynthParams {
     uint  width;      // frame size in pixels
     uint  height;
-    float2 flowScale; // flow texture value -> frame pixels
+    float2 flowCell;  // frame pixels per VTOpticalFlow cell (also value -> pixels)
     float t;          // phase in (0, 1)
     float occK;       // 1 / sigma^2 of the forward-backward consistency error (frame pixels)
     float edgeK;      // weight falloff for samples that leave the frame (per pixel outside)
 };
 
 static inline float2 flow_at(texture2d<half, access::sample> f, float2 p, constant SynthParams &sp) {
-    float2 uv = p / float2(sp.width, sp.height);
-    return float2(f.sample(kLinear, uv).xy) * sp.flowScale;
+    return vt_flow(f, p, float2(sp.width, sp.height), sp.flowCell);
 }
 
 // Forward-backward consistency at p for the flow pair (fwd, bwd):
@@ -241,14 +252,18 @@ kernel void synth_linear(texture2d<half, access::sample> i0 [[texture(0)]],
 // ---------------------------------------------------------------------------
 
 // Keep float2 members at 8-byte offsets: the host mirrors use float[2].
+constexpr sampler kLinearG(coord::normalized, address::clamp_to_edge, filter::linear);
+
 struct RefineParams {
     uint  width;      // frame size
     uint  height;
     uint  gw;         // grid size
     uint  gh;
-    float2 flowScale; // flow texture value -> frame pixels
+    float2 flowCell;  // frame pixels per VTOpticalFlow cell
     float cell;
     uint  iters;      // 0 = resample only
+    float2 priorScale; // refine_up: prior flow value -> pixels of this level
+    float2 priorCell;  // refine_up: pixels of this level per prior grid cell
 };
 
 static inline float lum(texture2d<half, access::sample> t, float2 p, float2 inv) {
@@ -266,19 +281,12 @@ static inline float window_sad(texture2d<half, access::sample> base, texture2d<h
     return s;
 }
 
-kernel void refine(texture2d<half, access::sample> base [[texture(0)]],   // frame the flow starts in
-                   texture2d<half, access::sample> other [[texture(1)]],  // frame it points into
-                   texture2d<half, access::sample> flow [[texture(2)]],
-                   texture2d<float, access::write> out [[texture(3)]],
-                   constant RefineParams &rp [[buffer(0)]],
-                   uint2 gid [[thread_position_in_grid]]) {
-    if (gid.x >= rp.gw || gid.y >= rp.gh) return;
-    const float2 size = float2(rp.width, rp.height);
-    const float2 inv = 1.0f / size;
-    const float2 p = min((float2(gid) + 0.5f) * rp.cell, size - 0.5f);
-    float2 f = float2(flow.sample(kLinear, p * inv).xy) * rp.flowScale;
-    float sad = rp.iters ? window_sad(base, other, p, f, inv) : 0.0f;
-    for (uint it = 0; it < rp.iters; it++) {
+// Lucas-Kanade steps from the starting flow f at grid point p.
+static inline float2 lk_refine(texture2d<half, access::sample> base, texture2d<half, access::sample> other,
+                               float2 p, float2 f, float2 inv, uint iters) {
+    if (iters == 0) return f;
+    float sad = window_sad(base, other, p, f, inv);
+    for (uint it = 0; it < iters; it++) {
         float gxx = 0, gxy = 0, gyy = 0, bx = 0, by = 0;
         for (int dy = -4; dy < 4; dy++) {
             for (int dx = -4; dx < 4; dx++) {
@@ -302,6 +310,39 @@ kernel void refine(texture2d<half, access::sample> base [[texture(0)]],   // fra
         f += d;
         if (len < 0.01f) break;
     }
+    return f;
+}
+
+// Starting flow from VTOpticalFlow. Also used on the scaled-down pair for
+// large frames (then width/height are the scaled size).
+kernel void refine(texture2d<half, access::sample> base [[texture(0)]],   // frame the flow starts in
+                   texture2d<half, access::sample> other [[texture(1)]],  // frame it points into
+                   texture2d<half, access::sample> flow [[texture(2)]],
+                   texture2d<float, access::write> out [[texture(3)]],
+                   constant RefineParams &rp [[buffer(0)]],
+                   uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= rp.gw || gid.y >= rp.gh) return;
+    const float2 size = float2(rp.width, rp.height);
+    const float2 inv = 1.0f / size;
+    const float2 p = min((float2(gid) + 0.5f) * rp.cell, size - 0.5f);
+    const float2 f = lk_refine(base, other, p, vt_flow(flow, p, size, rp.flowCell), inv, rp.iters);
+    out.write(float4(f, 0.0f, 0.0f), gid);
+}
+
+// Starting flow from a refined grid of the scaled-down pair (second level).
+kernel void refine_up(texture2d<half, access::sample> base [[texture(0)]],
+                      texture2d<half, access::sample> other [[texture(1)]],
+                      texture2d<float, access::sample> prior [[texture(2)]],
+                      texture2d<float, access::write> out [[texture(3)]],
+                      constant RefineParams &rp [[buffer(0)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= rp.gw || gid.y >= rp.gh) return;
+    const float2 size = float2(rp.width, rp.height);
+    const float2 inv = 1.0f / size;
+    const float2 p = min((float2(gid) + 0.5f) * rp.cell, size - 0.5f);
+    const float2 g = float2(prior.get_width(), prior.get_height());
+    const float2 f0 = prior.sample(kLinearG, p / (rp.priorCell * g)).xy * rp.priorScale;
+    const float2 f = lk_refine(base, other, p, f0, inv, rp.iters);
     out.write(float4(f, 0.0f, 0.0f), gid);
 }
 
@@ -316,7 +357,6 @@ struct SplatParams {
     float occK;       // 1 / sigma^2 of the consistency error
 };
 
-constexpr sampler kLinearG(coord::normalized, address::clamp_to_edge, filter::linear);
 
 // Refined flows live on the splat grid, already in frame pixels.
 static inline float2 flow_px(texture2d<float, access::sample> f, float2 p, constant SplatParams &sp) {

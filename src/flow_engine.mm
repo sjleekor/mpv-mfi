@@ -21,6 +21,8 @@
 #include "engine.h"
 #include "shaders_src.h"  // generated: kShaderSource
 
+#include <mach/mach_time.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cmath>
@@ -33,7 +35,7 @@ constexpr int kMaxFlowH = 1080;
 // Must match the structs in shaders.metal.
 struct SynthParams {
     uint32_t width, height;
-    float flowScale[2];
+    float flowCell[2];
     float t;
     float occK;
     float edgeK;
@@ -49,13 +51,16 @@ struct SplatParams {
 
 struct RefineParams {
     uint32_t width, height, gw, gh;
-    float flowScale[2];
+    float flowCell[2];
     float cell;
     uint32_t iters;
+    float priorScale[2];
+    float priorCell[2];
 };
-static_assert(offsetof(RefineParams, flowScale) == 16, "float2 must be 8-byte aligned for Metal");
+static_assert(offsetof(RefineParams, flowCell) == 16, "float2 must be 8-byte aligned for Metal");
+static_assert(offsetof(RefineParams, priorScale) == 32, "float2 must be 8-byte aligned for Metal");
 static_assert(offsetof(SplatParams, flowScale) == 24, "float2 must be 8-byte aligned for Metal");
-static_assert(offsetof(SynthParams, flowScale) == 8, "float2 must be 8-byte aligned for Metal");
+static_assert(offsetof(SynthParams, flowCell) == 8, "float2 must be 8-byte aligned for Metal");
 
 struct SplatSynthParams {
     uint32_t width, height, gw, gh;
@@ -68,6 +73,14 @@ struct SplatSynthParams {
 };
 
 constexpr float kEdgeK = 0.5f;
+
+double now_ms() {
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return double(mach_absolute_time()) * tb.numer / tb.denom / 1e6;
+}
+
+double gpu_ms(id<MTLCommandBuffer> cb) { return (cb.GPUEndTime - cb.GPUStartTime) * 1e3; }
 
 CVPixelBufferPoolRef make_pool(NSDictionary *attrs, int w, int h, OSType fmt) {
     NSMutableDictionary *a = [attrs mutableCopy] ?: [NSMutableDictionary dictionary];
@@ -165,10 +178,15 @@ public:
         }
         if (!fwd_ || !bwd_ || (scaled_ && (!smallA_ || !smallB_))) { err = "cannot allocate flow buffers"; return false; }
         flowObj_ = [[VTFrameProcessorOpticalFlow alloc] initWithForwardFlow:fwd_ backwardFlow:bwd_];
-        // Flow values are in flow-grid pixels (measured: a 40 px shift at
-        // 1920x1080 reads 5.0 on the 240x135 grid).
-        flowScale_[0] = float(w) / float(gw);
-        flowScale_[1] = float(h) / float(gh);
+        // The flow buffer has a standard size (e.g. 240x135 for both 1920x1080
+        // and 1920x800); the flow fills its top-left ceil(fw/C) x ceil(fh/C)
+        // cells, C = 4 or 8 input pixels, and values are in cells. C is the
+        // smallest power of two whose grid fits the buffer; this matched all
+        // twelve sizes measured (720x480 .. 3840x2160, 16:9 and not).
+        int C = 1;
+        while ((fw_ + C - 1) / C > gw || (fh_ + C - 1) / C > gh) C *= 2;
+        flowCell_[0] = float(C) * float(w) / float(fw_);
+        flowCell_[1] = float(C) * float(h) / float(fh_);
 
         device_ = MTLCreateSystemDefaultDevice();
         if (!device_) { err = "no Metal device"; return false; }
@@ -178,7 +196,8 @@ public:
         if (!lib) { err = std::string("Metal shader compile failed: ") + ce.localizedDescription.UTF8String; return false; }
         for (auto [name, slot] : {std::pair{@"synth_linear", &synth_}, std::pair{@"downscale", &downscale_},
                                   std::pair{@"splat", &splat_}, std::pair{@"splat_resolve", &resolve_},
-                                  std::pair{@"synth_splat", &synthSplat_}, std::pair{@"refine", &refine_}}) {
+                                  std::pair{@"synth_splat", &synthSplat_}, std::pair{@"refine", &refine_},
+                                  std::pair{@"refine_up", &refineUp_}}) {
             id<MTLFunction> f = [lib newFunctionWithName:name];
             *slot = f ? [device_ newComputePipelineStateWithFunction:f error:&ce] : nil;
             if (!*slot) { err = std::string("pipeline failed: ") + name.UTF8String; return false; }
@@ -190,8 +209,12 @@ public:
         const int cell = std::max(1, opt.cell);
         gw_ = (w + cell - 1) / cell;
         gh_ = (h + cell - 1) / cell;
+        sgw_ = (fw_ + cell - 1) / cell;
+        sgh_ = (fh_ + cell - 1) / cell;
         return true;
     }
+
+    const StageTimes *times() const override { return &times_; }
 
     CVPixelBufferRef newSourceBuffer() override { return from_pool(framePool_); }
     CVPixelBufferRef newDestinationBuffer() override { return from_pool(framePool_); }
@@ -199,6 +222,8 @@ public:
     bool interpolate(CVPixelBufferRef a, CVPixelBufferRef b, const std::vector<float> &phases,
                      const std::vector<CVPixelBufferRef> &out, bool sequential, std::string &err) override {
         @autoreleasepool {
+            const double t_start = now_ms();
+            times_ = StageTimes{};
             std::vector<CVMetalTextureRef> holders;
             auto wrap = [&](CVPixelBufferRef pb, MTLPixelFormat fmt) -> id<MTLTexture> {
                 CVMetalTextureRef h = nullptr;
@@ -236,6 +261,8 @@ public:
                 fb = smallB_;
             }
             prevB_ = b;
+            const double t_flow = now_ms();
+            times_.downscale = t_flow - t_start;
 
             // 2. Bidirectional flow (one call returns F01 and F10).
             VTFrameProcessorFrame *va = [[VTFrameProcessorFrame alloc] initWithBuffer:fa presentationTimeStamp:CMTimeMake(ts_, 1000)];
@@ -253,6 +280,7 @@ public:
                 err = std::string("VTOpticalFlow: ") + (e ? e.description.UTF8String : "parameters rejected");
                 return false;
             }
+            times_.flow = now_ms() - t_flow;
 
             // 3. Synthesis, all phases in one command buffer.
             id<MTLTexture> t0 = wrap(a, MTLPixelFormatRGBA16Float);
@@ -269,27 +297,65 @@ public:
             if (splat && !ensureSplat(phases.size())) { release(); err = "cannot allocate splat buffers"; return false; }
             const float occK = 1.0f / (opt_.occSigma * opt_.occSigma);
 
-            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            // Refinement gets its own command buffer so its GPU time can be read
+            // separately; both are committed before waiting.
+            id<MTLCommandBuffer> rcb = nil;
             if (splat) {
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                rcb = [queue_ commandBuffer];
+                id<MTLBlitCommandEncoder> blit = [rcb blitCommandEncoder];
                 for (size_t k = 0; k < 2 * phases.size(); k++) [blit fillBuffer:acc_[k] range:NSMakeRange(0, acc_[k].length) value:0];
                 [blit endEncoding];
-            }
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            if (splat) {
+                id<MTLComputeCommandEncoder> renc = [rcb computeCommandEncoder];
                 const uint32_t iters = uint32_t(std::max(0, opt_.refine));
-                for (int side = 0; side < 2; side++) {
-                    RefineParams rp{uint32_t(w_), uint32_t(h_), uint32_t(gw_), uint32_t(gh_), {flowScale_[0], flowScale_[1]},
-                                    float(std::max(1, opt_.cell)), iters};
-                    [enc setComputePipelineState:refine_];
-                    [enc setTexture:side ? t1 : t0 atIndex:0];
-                    [enc setTexture:side ? t0 : t1 atIndex:1];
-                    [enc setTexture:side ? tb : tf atIndex:2];
-                    [enc setTexture:refined_[side] atIndex:3];
-                    [enc setBytes:&rp length:sizeof(rp) atIndex:0];
-                    dispatch(enc, refine_, gw_, gh_);
+                const float cell = float(std::max(1, opt_.cell));
+                if (!scaled_) {
+                    for (int side = 0; side < 2; side++) {
+                        RefineParams rp{uint32_t(w_), uint32_t(h_), uint32_t(gw_), uint32_t(gh_), {flowCell_[0], flowCell_[1]},
+                                        cell, iters, {1, 1}, {1, 1}};
+                        [renc setComputePipelineState:refine_];
+                        [renc setTexture:side ? t1 : t0 atIndex:0];
+                        [renc setTexture:side ? t0 : t1 atIndex:1];
+                        [renc setTexture:side ? tb : tf atIndex:2];
+                        [renc setTexture:refined_[side] atIndex:3];
+                        [renc setBytes:&rp length:sizeof(rp) atIndex:0];
+                        dispatch(renc, refine_, gw_, gh_);
+                    }
+                } else {
+                    // Level 1 on the scaled-down pair (cheap, catches errors of
+                    // several full-size pixels), level 2 at full size.
+                    id<MTLTexture> s0 = wrap(smallA_, MTLPixelFormatRGBA16Float);
+                    id<MTLTexture> s1 = wrap(smallB_, MTLPixelFormatRGBA16Float);
+                    if (!s0 || !s1) { [renc endEncoding]; release(); err = "cannot wrap scaled frames"; return false; }
+                    const float sx = float(fw_) / float(w_), sy = float(fh_) / float(h_);
+                    for (int side = 0; side < 2; side++) {
+                        RefineParams rp{uint32_t(fw_), uint32_t(fh_), uint32_t(sgw_), uint32_t(sgh_),
+                                        {flowCell_[0] * sx, flowCell_[1] * sy}, cell, iters, {1, 1}, {1, 1}};
+                        [renc setComputePipelineState:refine_];
+                        [renc setTexture:side ? s1 : s0 atIndex:0];
+                        [renc setTexture:side ? s0 : s1 atIndex:1];
+                        [renc setTexture:side ? tb : tf atIndex:2];
+                        [renc setTexture:refinedS_[side] atIndex:3];
+                        [renc setBytes:&rp length:sizeof(rp) atIndex:0];
+                        dispatch(renc, refine_, sgw_, sgh_);
+                    }
+                    for (int side = 0; side < 2; side++) {
+                        RefineParams rp{uint32_t(w_), uint32_t(h_), uint32_t(gw_), uint32_t(gh_), {flowCell_[0], flowCell_[1]},
+                                        cell, uint32_t(std::max(0, opt_.refineFull)), {1.0f / sx, 1.0f / sy},
+                                        {cell / sx, cell / sy}};
+                        [renc setComputePipelineState:refineUp_];
+                        [renc setTexture:side ? t1 : t0 atIndex:0];
+                        [renc setTexture:side ? t0 : t1 atIndex:1];
+                        [renc setTexture:refinedS_[side] atIndex:2];
+                        [renc setTexture:refined_[side] atIndex:3];
+                        [renc setBytes:&rp length:sizeof(rp) atIndex:0];
+                        dispatch(renc, refineUp_, gw_, gh_);
+                    }
                 }
+                [renc endEncoding];
+                [rcb commit];
             }
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             for (size_t k = 0; k < phases.size(); k++) {
                 const float t = phases[k];
                 if (splat) {
@@ -318,7 +384,7 @@ public:
                     [enc setBytes:&sp length:sizeof(sp) atIndex:0];
                     dispatch(enc, synthSplat_, w_, h_);
                 } else {
-                    SynthParams sp{uint32_t(w_), uint32_t(h_), {flowScale_[0], flowScale_[1]}, t, occK, kEdgeK};
+                    SynthParams sp{uint32_t(w_), uint32_t(h_), {flowCell_[0], flowCell_[1]}, t, occK, kEdgeK};
                     [enc setComputePipelineState:synth_];
                     [enc setTexture:t0 atIndex:0];
                     [enc setTexture:t1 atIndex:1];
@@ -333,7 +399,13 @@ public:
             [cb commit];
             [cb waitUntilCompleted];
             release();
-            if (cb.status != MTLCommandBufferStatusCompleted) { err = "synthesis failed"; return false; }
+            if (cb.status != MTLCommandBufferStatusCompleted || (rcb && rcb.status != MTLCommandBufferStatusCompleted)) {
+                err = "synthesis failed";
+                return false;
+            }
+            if (rcb) times_.refineGpu = gpu_ms(rcb);
+            times_.synthGpu = gpu_ms(cb);
+            times_.total = now_ms() - t_start;
             return true;
         }
     }
@@ -341,10 +413,13 @@ public:
 private:
     // Two accumulators and two projected-flow textures per phase.
     bool ensureSplat(size_t phases) {
-        for (auto &r : refined_) {
-            if (r) continue;
+        for (int k = 0; k < 4; k++) {
+            id<MTLTexture> __strong &r = k < 2 ? refined_[k] : refinedS_[k - 2];
+            if (r || (k >= 2 && !scaled_)) continue;
             MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float
-                                                                                          width:gw_ height:gh_ mipmapped:NO];
+                                                                                          width:k < 2 ? gw_ : sgw_
+                                                                                         height:k < 2 ? gh_ : sgh_
+                                                                                      mipmapped:NO];
             td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
             td.storageMode = MTLStorageModePrivate;
             r = [device_ newTextureWithDescriptor:td];
@@ -370,11 +445,12 @@ private:
         [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
     }
 
-    int w_ = 0, h_ = 0, fw_ = 0, fh_ = 0, gw_ = 0, gh_ = 0;
+    int w_ = 0, h_ = 0, fw_ = 0, fh_ = 0, gw_ = 0, gh_ = 0, sgw_ = 0, sgh_ = 0;
     bool scaled_ = false;
     FlowOptions opt_;
-    float flowScale_[2] = {1, 1};
+    float flowCell_[2] = {8, 8};  // frame pixels per VTOpticalFlow cell
     int64_t ts_ = 0;
+    StageTimes times_;
 
     VTFrameProcessor *proc_ = nil;
     VTFrameProcessorOpticalFlow *flowObj_ = nil;
@@ -385,7 +461,9 @@ private:
     id<MTLDevice> device_ = nil;
     id<MTLCommandQueue> queue_ = nil;
     id<MTLComputePipelineState> synth_ = nil, downscale_ = nil, splat_ = nil, resolve_ = nil, synthSplat_ = nil, refine_ = nil;
-    id<MTLTexture> refined_[2] = {nil, nil};  // F01, F10 on the splat grid
+    id<MTLTexture> refined_[2] = {nil, nil};   // F01, F10 on the splat grid
+    id<MTLTexture> refinedS_[2] = {nil, nil};  // same on the scaled-down pair (frames above 1080p)
+    id<MTLComputePipelineState> refineUp_ = nil;
     std::vector<id<MTLBuffer>> acc_;
     std::vector<id<MTLTexture>> proj_;
     CVMetalTextureCacheRef texCache_ = nullptr;
