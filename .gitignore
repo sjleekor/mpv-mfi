@@ -1,4 +1,4 @@
 build/
-.claude/settings.local.json
+.claude/
 .DS_Store
 test_data/

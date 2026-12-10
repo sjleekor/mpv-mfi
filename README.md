@@ -375,3 +375,7 @@ SCENES="pan occl fast zoom rot letterbox logo fade cut" METHODS="mfi_vt mfi_vt_q
 - mpv 인코딩 모드(`--o`)에서 끝의 프레임 2\~3개가 빠진다(480개 중 478개). 재생에는 영향이 없을 것으로 보지만 확인하지 않았다.
 - 엔진 호출이 끝날 때까지 필터가 멈춰 기다리고, YUV ↔ RGBA 변환은 CPU 복사를 거친다. M5에서 줄인다.
 - 실제 화면 재생(ProMotion 120Hz)에서 끊김이 없는지는 아직 눈으로 확인하지 않았다.
+
+## 라이선스
+
+[MIT](LICENSE). 실행할 때 쓰는 mpv(GPL/LGPL), VapourSynth(LGPL), Apple 프레임워크는 이 저장소에 들어 있지 않고 각자의 라이선스를 따른다.
