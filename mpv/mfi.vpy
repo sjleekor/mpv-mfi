@@ -1,0 +1,76 @@
+# mpv VapourSynth script: interpolate video to the display refresh rate.
+#
+#   mpv --vf=vapoursynth=~/.config/mpv/vapoursynth/mfi.vpy:buffered-frames=8:concurrent-frames=4 ...
+#
+# Knobs (environment variables, all optional):
+#   MFI_FPS      target fps, e.g. 60 or 120. Default: mpv's display_fps, else 60.
+#   MFI_ENGINE   "vt" (VideoToolbox, default).
+#   MFI_QUALITY  0 = normal (default), 1 = quality.
+#   MFI_SCENE    scene-cut threshold, mean |dY| in [0, 1]; 0 disables. Default 0.12.
+#   MFI_MAX_PIXELS  skip interpolation above this many pixels per frame.
+#                   Default 2073600 (1920x1080): VideoToolbox is not real time at 4K.
+#   MFI_PLUGIN   path to libmfi.dylib. Default: next to this script.
+import os
+from fractions import Fraction
+
+import vapoursynth as vs
+
+core = vs.core
+
+_HERE = os.path.dirname(os.path.abspath(globals().get("__file__", "") or "."))
+
+
+def _load_plugin():
+    if hasattr(core, "mfi"):
+        return
+    candidates = [
+        os.environ.get("MFI_PLUGIN", ""),
+        os.path.join(_HERE, "libmfi.dylib"),
+        os.path.expanduser("~/.config/mpv/vapoursynth/libmfi.dylib"),
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            core.std.LoadPlugin(path=path)
+            return
+    raise vs.Error("mfi: libmfi.dylib not found (set MFI_PLUGIN)")
+
+
+def _rational(fps):
+    """Snap common NTSC rates to their exact fractions."""
+    for num, den in ((24000, 1001), (30000, 1001), (48000, 1001), (60000, 1001), (120000, 1001)):
+        if abs(fps - num / den) < 0.002:
+            return num, den
+    f = Fraction(fps).limit_denominator(1001)
+    return f.numerator, f.denominator
+
+
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+_load_plugin()
+
+clip = video_in  # noqa: F821  (provided by mpv)
+src_fps = globals().get("container_fps", 0) or 0
+if not src_fps and clip.fps_num:
+    src_fps = clip.fps_num / clip.fps_den
+target = _env_float("MFI_FPS", 0) or (globals().get("display_fps", 0) or 0) or 60.0
+max_pixels = _env_float("MFI_MAX_PIXELS", 1920 * 1080)
+
+if src_fps and target > src_fps * 1.05 and clip.width * clip.height <= max_pixels:
+    in_num, in_den = _rational(src_fps)
+    out_num, out_den = _rational(target)
+    clip = core.std.AssumeFPS(clip, fpsnum=in_num, fpsden=in_den)
+    clip = core.mfi.Interpolate(
+        clip,
+        num=out_num,
+        den=out_den,
+        engine=os.environ.get("MFI_ENGINE", "vt"),
+        quality=int(_env_float("MFI_QUALITY", 0)),
+        scene=_env_float("MFI_SCENE", 0.12),
+    )
+
+clip.set_output()
