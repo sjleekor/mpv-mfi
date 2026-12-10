@@ -73,15 +73,16 @@ int main(int argc, char **argv) {
 
         std::string err;
         std::unique_ptr<Engine> eng;
+        FlowOptions fo;
+        fo.motion = engine == "bm" ? 1 : 0;
+        fo.quality = quality;
+        fo.refine = refine;
+        if (const char *z = getenv("MFI_ZERO")) fo.zero = float(atof(z));  // A/B the zero-vector candidate
+        if (const char *t = getenv("MFI_BM_TEMPORAL")) fo.bmTemporal = atoi(t);  // A/B the temporal candidate
         const double tInit = now_ms();
         if (engine == "vt") {
             eng = make_vt_engine(w, h, quality, err);
         } else {
-            FlowOptions fo;
-            fo.motion = engine == "bm" ? 1 : 0;
-            fo.quality = quality;
-            fo.refine = refine;
-            if (const char *z = getenv("MFI_ZERO")) fo.zero = float(atof(z));  // A/B the zero-vector candidate
             eng = make_flow_engine(w, h, fo, err);
         }
         if (!eng) { fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
@@ -89,9 +90,6 @@ int main(int argc, char **argv) {
         // mpv recreates the filter on every seek: time a second engine too.
         double reinitMs = 0;
         if (engine != "vt") {
-            FlowOptions fo;
-            fo.motion = engine == "bm" ? 1 : 0;
-            fo.quality = quality;
             eng.reset();
             const double t = now_ms();
             eng = make_flow_engine(w, h, fo, err);

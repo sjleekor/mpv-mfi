@@ -28,8 +28,9 @@
 #                   yet (decoding and frame copies, not the engine, limit it).
 #   MFI_PLUGIN   path to libmfi.dylib. Default: next to this script.
 # Tuning and debugging ("flow" only; unset = engine default; also as
-# user-data keys cell, refine, refine_full, match, lambda, bm_out, zero, debug):
-#   MFI_CELL, MFI_REFINE, MFI_REFINE_FULL, MFI_MATCH, MFI_LAMBDA, MFI_BM_OUT, MFI_ZERO
+# user-data keys cell, refine, refine_full, match, lambda, bm_out, bm_temporal, zero, fade, debug):
+#   MFI_CELL, MFI_REFINE, MFI_REFINE_FULL, MFI_MATCH, MFI_LAMBDA, MFI_BM_OUT, MFI_BM_TEMPORAL, MFI_ZERO,
+#   MFI_FADE
 #   MFI_DEBUG    1 = motion as colours, 2 = synthesis decision
 #                (green both frames, red frame 0 only, blue frame 1 only)
 import os
@@ -143,8 +144,8 @@ else:
     )
 
 # Optional tuning keys: passed on only when given.
-_TUNING = {"cell": int, "refine": int, "refine_full": int, "match": float, "lambda": float, "bm_out": float, "zero": float,
-           "debug": int}
+_TUNING = {"cell": int, "refine": int, "refine_full": int, "match": float, "lambda": float, "bm_out": float, "bm_temporal": int, "zero": float,
+           "fade": float, "debug": int}
 for _key, _type in _TUNING.items():
     _raw = ud.get(_key) if ud is not None else os.environ.get("MFI_" + _key.upper())
     if _raw not in (None, ""):

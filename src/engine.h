@@ -49,8 +49,11 @@ struct FlowOptions {
     int refineFull = 2;      // frames above 1080p: steps at full size after the scaled-down pass
     float matchSigma = 0.03f;  // two-sided luma match tolerance before falling back to one side
     float bmLambda = 0.3f;   // block matching: cost per pixel of distance from the predicted vector
-    float bmOut = 0.045f;    // block matching: cost of a window pixel whose match falls outside the frame
+    float bmOut = 0.06f;     // block matching: cost of a window pixel whose match falls outside the frame
+    int bmTemporal = 1;      // block matching: also try the previous pair's vectors (0 off, 1 on)
     float zero = 0.0f;       // synthesis: also try the zero vector at every pixel if better by this much (< 0 off)
+    float fade = 0.02f;      // synthesis: a pair whose mean brightness ratio is off 1 by this much is a fade:
+                             // matched across the change, no zero vector (< 0: never)
     int debug = 0;           // 0 = picture, 1 = motion colours, 2 = synthesis decision (mode 0)
 };
 // Engine with VTOpticalFlow or block-matching motion and Metal synthesis (see flow_engine.mm).

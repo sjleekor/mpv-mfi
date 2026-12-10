@@ -10,7 +10,9 @@
 //   cell (splat grid, px), refine (Lucas-Kanade steps), refine_full (steps at full size above 1080p),
 //   match (two-sided luma match tolerance), lambda (block matching smoothness),
 //   bm_out (block matching: cost of a pixel matched outside the frame),
-//   zero (synthesis: zero-vector candidate margin, < 0 off)
+//   bm_temporal (block matching: previous pair's vectors as candidates, 0/1),
+//   zero (synthesis: zero-vector candidate margin, < 0 off),
+//   fade (synthesis: brightness change between the pair that makes it a fade, < 0 never)
 // debug:  0 = picture, 1 = motion as colours, 2 = synthesis decision (green both frames,
 //         red frame 0 only, blue frame 1 only)
 // scene:  scene-cut threshold, see cut_score(); 0 disables. A cut pair repeats the nearer source frame.
@@ -401,8 +403,10 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
         if (!getFloat("match", fo.matchSigma, 0.001f, 1000.0f)) return fail("match must be 0.001..1000");
         if (!getFloat("lambda", fo.bmLambda, 0.0f, 100.0f)) return fail("lambda must be 0..100");
         if (!getFloat("bm_out", fo.bmOut, 0.0f, 1.0f)) return fail("bm_out must be 0..1");
+        if (!getInt("bm_temporal", fo.bmTemporal, 0, 1)) return fail("bm_temporal must be 0 or 1");
         if (!getInt("debug", fo.debug, 0, 2)) return fail("debug must be 0, 1 or 2");
         if (!getFloat("zero", fo.zero, -1.0f, 1.0f)) return fail("zero must be -1..1");
+        if (!getFloat("fade", fo.fade, -1.0f, 1.0f)) return fail("fade must be -1..1");
         const char *motionName = vsapi->mapGetData(in, "motion", 0, &err);
         const std::string motion = err ? "vt" : motionName;
         if (motion != "vt" && motion != "bm") return fail("motion must be \"vt\" or \"bm\"");
@@ -457,6 +461,6 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI
                          VS_MAKE_VERSION(0, 1), VAPOURSYNTH_API_VERSION, 0, plugin);
     vspapi->registerFunction("Interpolate",
                              "clip:vnode;num:int:opt;den:int:opt;engine:data:opt;quality:int:opt;scene:float:opt;occ:float:opt;mode:int:opt;motion:data:opt;"
-                             "cell:int:opt;refine:int:opt;refine_full:int:opt;match:float:opt;lambda:float:opt;bm_out:float:opt;zero:float:opt;debug:int:opt;",
+                             "cell:int:opt;refine:int:opt;refine_full:int:opt;match:float:opt;lambda:float:opt;bm_out:float:opt;bm_temporal:int:opt;zero:float:opt;fade:float:opt;debug:int:opt;",
                              "clip:vnode;", create, nullptr, plugin);
 }

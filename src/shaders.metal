@@ -161,17 +161,22 @@ static inline float fb_error(texture2d<half, access::sample> fwd, texture2d<half
     return length(a + b);
 }
 
-// Catmull-Rom bicubic sample at pixel position p (pixel centres at +0.5),
-// using 9 bilinear taps instead of 16 point reads.
+// Keys bicubic sample (a = -0.75) at pixel position p (pixel centres at
+// +0.5), using 9 bilinear taps instead of 16 point reads. Sharper than
+// Catmull-Rom (a = -0.5): real clips +0.0..0.36 dB, synthetic scenes
+// -0.0..0.23 dB.
+constant float kKeysA = -0.75f;
 static inline float4 sample_cubic(texture2d<half, access::sample> t, float2 p, float2 size) {
     const float2 sp = p - 0.5f;
     const float2 base = floor(sp);
     const float2 f = sp - base;
     const float2 tc = base + 0.5f;
-    const float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
-    const float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
-    const float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
-    const float2 w3 = f * f * (-0.5f + 0.5f * f);
+    const float2 g = 1.0f - f;
+    const float a = kKeysA;
+    const float2 w0 = a * f * g * g;
+    const float2 w1 = ((a + 2.0f) * f - (a + 3.0f)) * f * f + 1.0f;
+    const float2 w2 = ((a + 2.0f) * g - (a + 3.0f)) * g * g + 1.0f;
+    const float2 w3 = a * g * f * f;
     const float2 w12 = w1 + w2;
     const float2 u0 = (tc - 1.0f) / size;
     const float2 u3 = (tc + 2.0f) / size;
@@ -418,6 +423,28 @@ kernel void splat_resolve(device const float4 *acc [[buffer(0)]],
     out.write(float4(f, a.w, 0.0f), gid);
 }
 
+// Mean brightness of the pair, sampled every 8 pixels: sums[0] frame 0,
+// sums[1] frame 1. Their ratio is the brightness change between the frames
+// (a fade); synth_splat matches across it.
+kernel void luma_sum(texture2d<half, access::read> i0 [[texture(0)]],
+                     texture2d<half, access::read> i1 [[texture(1)]],
+                     device atomic_float *sums [[buffer(0)]],
+                     uint2 gid [[thread_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    const uint2 p = gid * 8 + 4;
+    float a = 0.0f, b = 0.0f;
+    if (p.x < i0.get_width() && p.y < i0.get_height()) {
+        a = dot(float3(i0.read(p).rgb), float3(0.25f, 0.5f, 0.25f));
+        b = dot(float3(i1.read(p).rgb), float3(0.25f, 0.5f, 0.25f));
+    }
+    a = simd_sum(a);
+    b = simd_sum(b);
+    if (lane == 0) {
+        atomic_fetch_add_explicit(sums + 0, a, memory_order_relaxed);
+        atomic_fetch_add_explicit(sums + 1, b, memory_order_relaxed);
+    }
+}
+
 struct SplatSynthParams {
     uint  width;
     uint  height;
@@ -431,6 +458,7 @@ struct SplatSynthParams {
     float matchK;     // 1 / sigma^2 of the two-sided match cost (luma, 0..1)
     uint  debug;      // 0 = picture, 1 = motion colours, 2 = synthesis decision
     float zero;       // >= 0: also try the zero vector at every pixel, if better by this much; < 0: off
+    float fade;       // >= 0: a pair whose brightness ratio is off 1 by this much is a fade; < 0: never
 };
 
 // Motion as colour: hue = direction, saturation = length (full at 32 px).
@@ -442,17 +470,20 @@ static inline float3 flow_colour(float2 f) {
 }
 
 
-static inline float luma_at(texture2d<half, access::sample> t, float2 p, float2 size) {
-    return dot(float3(t.sample(kLinear, p / size).rgb), float3(0.25f, 0.5f, 0.25f));
+constant float3 kLumaW = float3(0.25f, 0.5f, 0.25f);
+
+static inline float luma_at(texture2d<half, access::sample> t, float2 p, float2 size, float3 w) {
+    return dot(float3(t.sample(kLinear, p / size).rgb), w);
 }
 
 // Mean absolute luma difference between frame 0 around p0 and frame 1 around
-// p1 (5-point cross). Low when both samples show the same content.
+// p1 (5-point cross). Low when both samples show the same content. Frame 0's
+// luma weights w0 carry a brightness factor (kLumaW: none).
 static inline float match_cost(texture2d<half, access::sample> i0, texture2d<half, access::sample> i1,
-                               float2 p0, float2 p1, float2 size) {
+                               float2 p0, float2 p1, float2 size, float3 w0) {
     const float2 o[5] = {float2(0, 0), float2(-1.5f, 0), float2(1.5f, 0), float2(0, -1.5f), float2(0, 1.5f)};
     float c = 0.0f;
-    for (int k = 0; k < 5; k++) c += fabs(luma_at(i0, p0 + o[k], size) - luma_at(i1, p1 + o[k], size));
+    for (int k = 0; k < 5; k++) c += fabs(luma_at(i0, p0 + o[k], size, w0) - luma_at(i1, p1 + o[k], size, kLumaW));
     return c * 0.2f;
 }
 
@@ -472,11 +503,19 @@ kernel void synth_splat(texture2d<half, access::sample> i0 [[texture(0)]],
                         texture2d<float, access::sample> pb [[texture(3)]],  // from frame 1 (F10)
                         texture2d<half, access::write> out [[texture(4)]],
                         constant SplatSynthParams &sp [[buffer(0)]],
+                        device const float *sums [[buffer(1)]],  // luma_sum
                         uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= sp.width || gid.y >= sp.height) return;
     const float t = sp.t;
     const float2 size = float2(sp.width, sp.height);
     const float2 p = float2(gid) + 0.5f;
+    // A fade: the mean brightness changes by more than the moving content
+    // changes it (up to 0.9 % per pair in the test clips). Every pixel then
+    // changes by about this factor, so frame 0 is matched with it applied,
+    // and the zero vector is left out (below).
+    const float gain = (sums[1] + 1e-3f) / (sums[0] + 1e-3f);
+    const bool fade = sp.fade >= 0.0f && fabs(gain - 1.0f) >= sp.fade;
+    const float3 w0 = fade ? gain * kLumaW : kLumaW;
 
     // Step 1: best two-sided trajectory among the neighbouring cells.
     const float2 q = p / sp.cell - 0.5f;
@@ -493,15 +532,18 @@ kernel void synth_splat(texture2d<half, access::sample> i0 [[texture(0)]],
             const float2 p0 = p - t * f;
             const float2 p1 = p + (1.0f - t) * f;
             if (outside(p0, size) > 0.0f || outside(p1, size) > 0.0f) continue;
-            const float cost = match_cost(i0, i1, p0, p1, size) + (v.z < sp.covLo ? 0.01f : 0.0f);
+            const float cost = match_cost(i0, i1, p0, p1, size, w0) + (v.z < sp.covLo ? 0.01f : 0.0f);
             if (cost < best) { best = cost; b0 = p0; b1 = p1; }
         }
     }
     // A static overlay (logo, subtitle) sits among moving content, and its
     // pixels get the content's vectors. The zero vector, tried last so that
     // ties keep the flow, keeps them in place.
-    if (sp.zero >= 0.0f) {
-        const float cost = match_cost(i0, i1, p, p, size) + sp.zero;
+    // Not in a fade: there the brightness change looks like motion along
+    // smooth gradients, the zero vector matched it over as much as half of
+    // the picture, and those pixels blended two different places.
+    if (sp.zero >= 0.0f && !fade) {
+        const float cost = match_cost(i0, i1, p, p, size, kLumaW) + sp.zero;
         if (cost < best) { best = cost - sp.zero; b0 = p; b1 = p; }
     }
     const float alpha = best < 1e8f ? exp(-best * best * sp.matchK) : 0.0f;
@@ -545,7 +587,8 @@ kernel void synth_splat(texture2d<half, access::sample> i0 [[texture(0)]],
 //
 // Luma pyramid of both frames (bm_luma, bm_down). From the coarsest level
 // down, each 8x8 block picks the best of a few candidate vectors (zero, the
-// coarser level's vector at the block and its four neighbours) and then
+// coarser level's vector at the block and its four neighbours; on the two
+// finest levels optionally the previous pair's vectors too) and then
 // searches all integer vectors within a small radius of it (bm_search). A
 // second pass at the same level takes the neighbours' results as candidates,
 // which spreads good vectors across flat areas (3DRS-style). The cost is
@@ -583,6 +626,8 @@ struct BMParams {
     float lambda;     // cost per pixel of distance from the predictor
     uint  usePrior;   // 0: no prior (coarsest level, first pass)
     float outCost;    // cost of a window pixel whose match falls outside the frame (FlowOptions::bmOut)
+    uint  temporal;   // 1: the previous pair's vectors are candidates (texture 4)
+    int   tmargin;    // ... except in the outermost tmargin blocks on each side
 };
 
 // One SIMD group (32 lanes) per block, four blocks per threadgroup. The
@@ -597,10 +642,10 @@ constant int kBMMaxS = kBMWin + 2 * kBMMaxR;
 // vector win there instead of a false match against the clamped edge.
 // It also stands for "no match": where content leaves or enters, the best
 // in-frame candidate is a false match, and a higher cost lets it win. The
-// default 0.045 is a trade-off (docs/plan.md): real footage with content
-// leaving the frame wants more (stairs: 0.10 gives +2.9 dB), the synthetic
-// fast pan wants less (0.10 gives -6 dB). Tried and dropped: a cost relative
-// to the candidate's in-frame SAD, and a cost that grows per level.
+// default 0.06 is a trade-off (docs/plan.md): real footage wants more
+// (0.045 -> 0.06: stairs +1.9 dB, real fast pans +0.7..0.9 dB), the
+// synthetic 60 px/frame pan wants less (-1.4 dB). Tried and dropped: a cost
+// relative to the candidate's in-frame SAD, and a cost that grows per level.
 
 static inline float bm_pix(float a, float b, float outCost) {
     return a < 0.0f ? 0.0f : (b < 0.0f ? outCost : fabs(a - b));
@@ -618,6 +663,7 @@ kernel void bm_search(texture2d<half, access::read> base [[texture(0)]],    // f
                       texture2d<half, access::read> other [[texture(1)]],   // frame they point into
                       texture2d<float, access::read> prior [[texture(2)]],  // coarser or same level vectors
                       texture2d<float, access::write> out [[texture(3)]],
+                      texture2d<float, access::read> prev [[texture(4)]],   // previous pair's vectors, this level
                       constant BMParams &bp [[buffer(0)]],
                       uint tg [[threadgroup_position_in_grid]],
                       uint sg [[simdgroup_index_in_threadgroup]],
@@ -651,6 +697,18 @@ kernel void bm_search(texture2d<half, access::read> base [[texture(0)]],    // f
         const int2 off[6] = {int2(0, 0), int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
         if (lane >= 1 && lane < 6)
             cand = round(prior.read(uint2(clamp(pc + off[lane], int2(0), pg))).xy * bp.priorScale);
+    }
+    // Temporal candidates (3DRS): the previous pair's final vectors at this
+    // block and its four neighbours, on the next five lanes. The predictor
+    // stays the spatial one. Not near the frame edge: there content enters or
+    // leaves without a true match, and the previous pair's vector brings back
+    // a false in-frame match that bm_out would otherwise keep out (stairs).
+    if (bp.temporal && all(int2(gid) >= bp.tmargin) && all(int2(gid) < int2(bp.bw, bp.bh) - bp.tmargin)) {
+        const int2 tmax = int2(prev.get_width(), prev.get_height()) - 1;
+        const int2 off[5] = {int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
+        if (lane >= nc && lane < nc + 5)
+            cand = round(prev.read(uint2(clamp(int2(gid) + off[lane - nc], int2(0), tmax))).xy);
+        nc += 5;
     }
     float cost = INFINITY;
     if (lane < nc) {

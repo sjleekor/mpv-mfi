@@ -75,11 +75,19 @@ struct BMParams {
     float lambda;
     uint32_t usePrior;
     float outCost;
+    uint32_t temporal;
+    int32_t tmargin;
 };
 
 constexpr int kBlock = 8;         // block matching block size and spacing (bm_search assumes 8)
 constexpr int kCoarseRadius = 8;  // full search radius on the coarsest level
 constexpr int kMaxLevels = 6;
+// bmTemporal: levels that get the previous pair's vectors as candidates (the
+// finest ones; on coarser levels they kept false edge matches alive: stairs
+// -6 dB with all five levels), and the frame-edge band without them, in
+// blocks (stairs -0.16 dB with 4 blocks on level 1, +0.05 with 8).
+constexpr int kTemporalLevels = 2;
+constexpr int kTemporalMargin = 8;
 
 struct SplatSynthParams {
     uint32_t width, height, gw, gh;
@@ -91,6 +99,7 @@ struct SplatSynthParams {
     float matchK;
     uint32_t debug;
     float zero;
+    float fade;
 };
 
 constexpr float kEdgeK = 0.5f;
@@ -202,7 +211,8 @@ public:
                                   std::pair{@"splat", &splat_}, std::pair{@"splat_resolve", &resolve_},
                                   std::pair{@"synth_splat", &synthSplat_}, std::pair{@"refine", &refine_},
                                   std::pair{@"refine_up", &refineUp_}, std::pair{@"bm_luma", &bmLuma_},
-                                  std::pair{@"bm_down", &bmDown_}, std::pair{@"bm_search", &bmSearch_}}) {
+                                  std::pair{@"bm_down", &bmDown_}, std::pair{@"bm_search", &bmSearch_},
+                                  std::pair{@"luma_sum", &lumaSum_}}) {
             id<MTLFunction> f = [lib newFunctionWithName:name];
             *slot = f ? [device_ newComputePipelineStateWithFunction:f error:&ce] : nil;
             if (!*slot) { err = std::string("pipeline failed: ") + name.UTF8String; return false; }
@@ -221,6 +231,8 @@ public:
         sgw_ = (fw_ + cell - 1) / cell;
         sgh_ = (fh_ + cell - 1) / cell;
         if (!vt_ && !initBM()) { err = "cannot allocate block matching textures"; return false; }
+        sums_ = [device_ newBufferWithLength:2 * sizeof(float) options:MTLResourceStorageModePrivate];
+        if (!sums_) { err = "cannot allocate brightness buffer"; return false; }
         return true;
     }
 
@@ -318,7 +330,7 @@ public:
             if (!vt_) {
                 mcb = [queue_ commandBuffer];
                 id<MTLComputeCommandEncoder> menc = [mcb computeCommandEncoder];
-                encodeBM(menc, s0, s1);
+                encodeBM(menc, s0, s1, sequential);
                 [menc endEncoding];
                 [mcb commit];
             }
@@ -327,8 +339,15 @@ public:
                 rcb = [queue_ commandBuffer];
                 id<MTLBlitCommandEncoder> blit = [rcb blitCommandEncoder];
                 for (size_t k = 0; k < 2 * phases.size(); k++) [blit fillBuffer:acc_[k] range:NSMakeRange(0, acc_[k].length) value:0];
+                [blit fillBuffer:sums_ range:NSMakeRange(0, sums_.length) value:0];
                 [blit endEncoding];
                 id<MTLComputeCommandEncoder> renc = [rcb computeCommandEncoder];
+                // Mean brightness of the pair, for synth_splat (fades).
+                [renc setComputePipelineState:lumaSum_];
+                [renc setTexture:s0 atIndex:0];
+                [renc setTexture:s1 atIndex:1];
+                [renc setBuffer:sums_ offset:0 atIndex:0];
+                dispatch(renc, lumaSum_, (fw_ + 7) / 8, (fh_ + 7) / 8);
                 const uint32_t iters = uint32_t(std::max(0, opt_.refine));
                 const float cell = float(std::max(1, opt_.cell));
                 const float sx = float(fw_) / float(w_), sy = float(fh_) / float(h_);
@@ -389,7 +408,7 @@ public:
                     }
                     SplatSynthParams sp{uint32_t(w_), uint32_t(h_), uint32_t(gw_), uint32_t(gh_), float(std::max(1, opt_.cell)),
                                         t, kEdgeK, 0.05f, 0.5f, 1.0f / (opt_.matchSigma * opt_.matchSigma),
-                                        uint32_t(opt_.debug), opt_.zero};
+                                        uint32_t(opt_.debug), opt_.zero, opt_.fade};
                     [enc setComputePipelineState:synthSplat_];
                     [enc setTexture:t0 atIndex:0];
                     [enc setTexture:t1 atIndex:1];
@@ -397,6 +416,7 @@ public:
                     [enc setTexture:proj_[2 * k + 1] atIndex:3];
                     [enc setTexture:outs[k] atIndex:4];
                     [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+                    [enc setBuffer:sums_ offset:0 atIndex:1];
                     dispatch(enc, synthSplat_, w_, h_);
                 } else {
                     SynthParams sp{uint32_t(w_), uint32_t(h_), {flowCell_[0], flowCell_[1]}, t, occK, kEdgeK};
@@ -520,13 +540,28 @@ private:
                     vec_[k][pass][l] = tex(MTLPixelFormatRG32Float, bw, bh);
                     if (!vec_[k][pass][l]) return false;
                 }
+                if (opt_.bmTemporal) {
+                    prevVec_[k][l] = tex(MTLPixelFormatRG32Float, bw, bh);
+                    if (!prevVec_[k][l]) return false;
+                }
             }
         }
         return true;
     }
 
     // Block matching on the motion-resolution pair; result in vec_[side][1][0].
-    void encodeBM(id<MTLComputeCommandEncoder> enc, id<MTLTexture> f0, id<MTLTexture> f1) {
+    // With bmTemporal the previous pair's final vectors are kept by swapping
+    // them into prevVec_ (no copy) and offered as candidates when this pair
+    // directly follows it (not after a seek, a scene cut or an error).
+    // The GPU runs this pair's search after the previous pair's on the same
+    // queue, so the swapped textures hold finished results.
+    void encodeBM(id<MTLComputeCommandEncoder> enc, id<MTLTexture> f0, id<MTLTexture> f1, bool sequential) {
+        const bool temporal = opt_.bmTemporal && sequential && havePrev_;
+        if (opt_.bmTemporal) {
+            for (int side = 0; side < 2; side++)
+                for (int l = 0; l < levels_; l++) std::swap(vec_[side][1][l], prevVec_[side][l]);
+            havePrev_ = true;
+        }
         for (int k = 0; k < 2; k++) {
             [enc setComputePipelineState:bmLuma_];
             [enc setTexture:k ? f1 : f0 atIndex:0];
@@ -547,12 +582,15 @@ private:
                 for (int side = 0; side < 2; side++) {
                     BMParams bp{uint32_t(lw_[l]), uint32_t(lh_[l]), bw, bh, uint32_t(kBlock),
                                 pass ? 1 : (coarsest ? kCoarseRadius : 2), pass ? 1.0f : 2.0f, opt_.bmLambda,
-                                uint32_t(pass || !coarsest), opt_.bmOut};
+                                uint32_t(pass || !coarsest), opt_.bmOut,
+                                uint32_t(temporal && pass == 0 && l < kTemporalLevels),
+                                kTemporalMargin};
                     id<MTLTexture> prior = pass ? vec_[side][0][l] : (coarsest ? vec_[side][1][l] : vec_[side][1][l + 1]);
                     [enc setTexture:lum_[side][l] atIndex:0];
                     [enc setTexture:lum_[1 - side][l] atIndex:1];
                     [enc setTexture:prior atIndex:2];
                     [enc setTexture:vec_[side][pass][l] atIndex:3];
+                    [enc setTexture:opt_.bmTemporal ? prevVec_[side][l] : prior atIndex:4];  // unread when off
                     [enc setBytes:&bp length:sizeof(bp) atIndex:0];
                     // One SIMD group per block, four per threadgroup.
                     [enc dispatchThreadgroups:MTLSizeMake((bw * bh + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -616,10 +654,13 @@ private:
     id<MTLTexture> refined_[2] = {nil, nil};   // F01, F10 on the splat grid
     id<MTLTexture> refinedS_[2] = {nil, nil};  // same on the scaled-down pair (frames above 1080p)
     id<MTLComputePipelineState> refineUp_ = nil;
-    id<MTLComputePipelineState> bmLuma_ = nil, bmDown_ = nil, bmSearch_ = nil;
+    id<MTLComputePipelineState> bmLuma_ = nil, bmDown_ = nil, bmSearch_ = nil, lumaSum_ = nil;
+    id<MTLBuffer> sums_ = nil;  // mean brightness of the pair (luma_sum)
     int levels_ = 0, lw_[kMaxLevels] = {}, lh_[kMaxLevels] = {};
     id<MTLTexture> lum_[2][kMaxLevels] = {};        // luma pyramid of frame 0 and 1
     id<MTLTexture> vec_[2][2][kMaxLevels] = {};     // [direction][pass][level] block vectors
+    id<MTLTexture> prevVec_[2][kMaxLevels] = {};    // previous pair's vec_[direction][1][level] (bmTemporal)
+    bool havePrev_ = false;                         // prevVec_ holds a pair's vectors
     std::vector<id<MTLBuffer>> acc_;
     std::vector<id<MTLTexture>> proj_;
     CVMetalTextureCacheRef texCache_ = nullptr;

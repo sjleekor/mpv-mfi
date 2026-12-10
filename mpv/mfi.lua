@@ -44,9 +44,11 @@ local opts = {
     match = "",
     lambda = "",
     bm_out = "",
+    bm_temporal = "",
+    fade = "",
     zero = "",
 }
-local TUNING = {"cell", "refine", "refine_full", "match", "lambda", "bm_out", "zero"}
+local TUNING = {"cell", "refine", "refine_full", "match", "lambda", "bm_out", "bm_temporal", "zero", "fade"}
 local DEBUG_LABELS = {[0] = "끔", [1] = "움직임 색", [2] = "합성 판단 (초록 양쪽, 빨강 앞 프레임, 파랑 뒤 프레임)"}
 
 local PRESETS = {
