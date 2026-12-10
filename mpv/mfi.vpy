@@ -1,5 +1,13 @@
 # mpv VapourSynth script: interpolate video to the display refresh rate.
 #
+# Normally added by the mpv script mfi.lua (presets, menu, status), which
+# decides whether to interpolate and passes the settings in the filter's
+# user-data, e.g. "fps=120;engine=flow;motion=vt;quality=0;scene=0.12;occ=1.5".
+# With user-data the script only checks that the target is above the source
+# rate; the rules below (MFI_MAX_SRC_FPS, MFI_MAX_PIXELS) are mfi.lua's job.
+#
+# Without user-data (filter added by hand) the environment variables apply:
+#
 #   mpv --vf=vapoursynth=~/.config/mpv/vapoursynth/mfi.vpy:buffered-frames=8:concurrent-frames=4 ...
 #
 # Knobs (environment variables, all optional):
@@ -58,29 +66,53 @@ def _env_float(name, default):
         return float(default)
 
 
+def _user_data():
+    """Settings from mfi.lua ("key=value;key=value"), or None."""
+    raw = globals().get("user_data") or ""
+    if not raw:
+        return None
+    out = {}
+    for part in raw.split(";"):
+        if "=" in part:
+            key, value = part.split("=", 1)
+            out[key.strip()] = value.strip()
+    return out
+
+
+def _num(d, key, default):
+    try:
+        return float(d.get(key, default))
+    except ValueError:
+        return float(default)
+
+
 _load_plugin()
 
 clip = video_in  # noqa: F821  (provided by mpv)
 src_fps = globals().get("container_fps", 0) or 0
 if not src_fps and clip.fps_num:
     src_fps = clip.fps_num / clip.fps_den
-target = _env_float("MFI_FPS", 0) or (globals().get("display_fps", 0) or 0) or 60.0
-max_pixels = _env_float("MFI_MAX_PIXELS", 1920 * 1080)
-max_src_fps = _env_float("MFI_MAX_SRC_FPS", 40)
+display = globals().get("display_fps", 0) or 0
 
-if (
-    src_fps
-    and src_fps <= max_src_fps + 0.01  # container_fps carries float noise (60.0000024)
-    and target > src_fps * 1.05
-    and clip.width * clip.height <= max_pixels
-):
-    in_num, in_den = _rational(src_fps)
-    out_num, out_den = _rational(target)
-    clip = core.std.AssumeFPS(clip, fpsnum=in_num, fpsden=in_den)
-    clip = core.mfi.Interpolate(
-        clip,
-        num=out_num,
-        den=out_den,
+ud = _user_data()
+if ud is not None:
+    target = _num(ud, "fps", 0) or display or 60.0
+    allowed = True
+    settings = dict(
+        engine=ud.get("engine", "flow"),
+        quality=int(_num(ud, "quality", 0)),
+        scene=_num(ud, "scene", 0.12),
+        occ=_num(ud, "occ", 1.5),
+        mode=int(_num(ud, "mode", 0)),
+        motion=ud.get("motion", "vt"),
+    )
+else:
+    target = _env_float("MFI_FPS", 0) or display or 60.0
+    allowed = (
+        src_fps <= _env_float("MFI_MAX_SRC_FPS", 40) + 0.01  # container_fps carries float noise (60.0000024)
+        and clip.width * clip.height <= _env_float("MFI_MAX_PIXELS", 1920 * 1080)
+    )
+    settings = dict(
         engine=os.environ.get("MFI_ENGINE", "flow"),
         quality=int(_env_float("MFI_QUALITY", 0)),
         scene=_env_float("MFI_SCENE", 0.12),
@@ -88,5 +120,11 @@ if (
         mode=int(_env_float("MFI_MODE", 0)),
         motion=os.environ.get("MFI_MOTION", "vt"),
     )
+
+if src_fps and allowed and target > src_fps * 1.05:
+    in_num, in_den = _rational(src_fps)
+    out_num, out_den = _rational(target)
+    clip = core.std.AssumeFPS(clip, fpsnum=in_num, fpsden=in_den)
+    clip = core.mfi.Interpolate(clip, num=out_num, den=out_den, **settings)
 
 clip.set_output()

@@ -40,33 +40,63 @@ mpv ──(디코딩된 YUV 프레임)──► mfi.vpy ──► mfi.Interpolat
 | `src/shaders.metal` | Metal 커널 전부: YUV ↔ RGBA16F, 축소, 블록 매칭, 흐름 보정, 투사, 합성 |
 | `src/metal_color.mm` | YUV ↔ RGBA16F 변환 호출 |
 | `src/engine.h` | 엔진 인터페이스와 `flow` 엔진 옵션 |
-| `mpv/mfi.vpy` | mpv가 부르는 스크립트. 목표 fps는 디스플레이 주사율 |
+| `mpv/mfi.vpy` | mpv가 부르는 VapourSynth 스크립트. 설정은 `mfi.lua`가 `user-data`로 넘긴다 |
+| `mpv/mfi.lua` | mpv Lua 스크립트: 프리셋, 메뉴, 단축키, 상태 표시, 해상도·fps 규칙 |
+| `mpv/mfi.conf` | `mfi.lua` 설정 예시 |
+| `scripts/install.sh` | 빌드하고 mpv 설정 폴더에 설치 |
 | `tools/eval.sh` | 정답 영상과 비교하는 품질 평가 (패닝, 가림, 빠른 패닝, 확대, 회전, 4K 패닝·가림) |
 | `tools/bench.mm` | 엔진 단계별 시간 측정 (`cmake --build build --target mfi_bench`, `build/mfi_bench 3840 2160`) |
 
 ## 빌드와 설치
 
-필요한 것: Xcode(Command Line Tools), CMake, Homebrew `mpv`·`vapoursynth`. macOS 15.4 이상, Apple silicon.
+필요한 것: Xcode(Command Line Tools), CMake, Homebrew `mpv`(0.39 이상, 메뉴용)·`vapoursynth`. macOS 15.4 이상, Apple silicon.
 
 ```sh
-scripts/install.sh          # build/ 에 빌드하고 ~/.config/mpv/vapoursynth/ 에 복사한다
+scripts/install.sh
 ```
 
-`~/.config/mpv/mpv.conf`에 아래를 넣는다. `install.sh`는 이 파일을 건드리지 않는다.
+빌드한 뒤 `~/.config/mpv/` 아래에 넣는다. `MFI_MPV_DIR`로 다른 곳에 넣을 수 있다.
+
+| 파일 | 위치 |
+|---|---|
+| `libmfi.dylib`, `mfi.vpy` | `vapoursynth/` |
+| `mfi.lua` (프리셋·메뉴·상태) | `scripts/` |
+| `mfi.conf` (설정) | `script-opts/`. 이미 있으면 덮지 않는다 |
+
+`~/.config/mpv/mpv.conf`에는 아래만 넣는다. 필터는 `mfi.lua`가 넣고 바꾸므로 `vf=` 줄을 두지 않는다. 예전 안내대로 `vf=vapoursynth=...mfi.vpy` 줄이 있으면 지운다. 두면 필터가 두 개 걸린다.
 
 ```
 hwdec=videotoolbox-copy
-vf=vapoursynth=~~/vapoursynth/mfi.vpy:buffered-frames=8:concurrent-frames=4
 video-sync=display-resample
 ```
 
-켜고 끄기만 하려면 `vf=` 줄 대신 `input.conf`에 단축키를 둔다.
+### 쓰는 법
 
-```
-I vf toggle vapoursynth=~~/vapoursynth/mfi.vpy:buffered-frames=8:concurrent-frames=4
-```
+| 키 | 하는 일 |
+|---|---|
+| `Alt+I` | 메뉴: 프리셋, 목표 fps, 큰 영상(1080p 초과)용 프리셋, 상태 계속 보기 |
+| `Alt+P` | 다음 프리셋 (끄기 → 빠름 → 균형 → 화질) |
+| `Alt+O` | 끄기 ↔ 마지막 프리셋 |
+| `Alt+S` | 상태 4초 표시. 보이는 동안 한 번 더 누르면 계속 표시, 또 누르면 끔 |
+
+| 프리셋 | 내용 |
+|---|---|
+| 끄기 | 보간하지 않는다 |
+| 빠름 | `flow` 엔진 + 블록 매칭(`motion=bm`). 가장 가볍다 |
+| 균형 (기본) | `flow` 엔진 + VTOpticalFlow |
+| 화질 | `flow` 엔진 + VTOpticalFlow 품질 우선 |
+
+- 재생을 멈추지 않고 바뀐다. 120Hz 화면에서 1080p 영상으로 프리셋을 네 번 바꾸는 동안 프레임 누락이 없었다.
+- 고른 프리셋·목표 fps·큰 영상 규칙은 다음 실행에도 남는다(`~/.config/mpv/mfi.json`, `remember=no`로 끈다).
+- 상태 화면에는 보간 여부와 이유(예: "원본 59.940 fps가 상한 40 fps보다 높습니다"), 원본 → 목표 fps, 출력 fps, 프레임 누락 수가 나온다.
+- 화면 주사율이 다른 모니터로 창을 옮기면 목표 fps를 다시 맞춘다(목표 fps가 자동일 때).
+- 기본 규칙: 원본이 40fps보다 높거나 1080p보다 크면 보간하지 않는다. `mfi.conf`의 `max_src_fps`, `max_pixels`, `large_preset`으로 바꾼다. 설정 항목은 [`mpv/mfi.conf`](mpv/mfi.conf)에 설명이 있다.
+- 키는 `input.conf`에서 바꾼다: `Ctrl+i script-binding mfi/menu` (이름: `menu`, `cycle`, `toggle`, `status`).
+- 다른 프로그램에서 IPC로 조절할 수 있다: `script-message mfi-preset fast`, `script-message mfi-fps 120`, 상태는 속성 `user-data/mfi`.
 
 ### 조절 (환경 변수)
+
+`mfi.lua` 없이 필터를 직접 걸 때(`--vf=vapoursynth=~~/vapoursynth/mfi.vpy:buffered-frames=8:concurrent-frames=4`)만 쓴다. `mfi.lua`가 필터를 걸면 그 설정이 이긴다.
 
 | 변수 | 기본값 | 뜻 |
 |---|---|---|

@@ -110,6 +110,16 @@
 - `fast`의 큰 움직임에서는 VT quality가 아직 낫다.
 - 기본값은 아직 `motion="vt"`다.
 
+### 설정 UI (2026-12-11, M3 뒤)
+
+SVP Manager처럼 설정을 쉽게 바꾸려고 mpv Lua 스크립트 `mpv/mfi.lua`를 더했다. 쓰는 법은 [README](../README.md) "쓰는 법"에 있다.
+
+- mpv vapoursynth 필터의 `user-data` 옵션으로 설정을 `mfi.vpy`에 넘긴다. 환경 변수는 mpv를 켤 때 한 번만 읽혀 재생 중에 못 바꾼다.
+- 보간할지(원본 fps, 크기, 목표 fps)는 `mfi.lua`가 정한다. 그래야 상태 화면에 이유를 보여 줄 수 있다. `user-data` 없이 필터를 직접 걸면 예전처럼 환경 변수 규칙을 쓴다(`tools/eval.sh`).
+- 프리셋 4개(끄기·빠름·균형·화질), 메뉴(`mp.input.select`), 상태 표시, 고른 값 기억, 큰 영상용 프리셋, 필터 실패 감지(로그의 "Disabling filter mfi"), 다른 프로그램용 상태 속성 `user-data/mfi`와 `script-message`.
+- 확인: IPC로 프리셋·fps·규칙을 바꿔 필터 문자열과 출력 fps를 봤다. 120Hz 화면에서 프리셋을 네 번 바꾸는 동안 프레임 누락 0. 메뉴와 상태의 한글이 제대로 그려지는 것을 창 스크린샷으로 봤다.
+- 메뉴 막대 앱(B안)이 필요해지면 `script-message`와 `user-data/mfi`를 IPC로 쓰면 된다.
+
 ### 목표
 
 | 항목 | 목표 |
