@@ -10,6 +10,8 @@
 #   MFI_OCC      "flow" only: occlusion tolerance in pixels. Default 1.5.
 #   MFI_MODE     "flow" only: 0 = flow projection (default), 1 = linear approximation.
 #   MFI_SCENE    scene-cut threshold, mean |dY| in [0, 1]; 0 disables. Default 0.12.
+#   MFI_MAX_SRC_FPS  interpolate only sources at or below this frame rate.
+#                Default 40: films and 24/25/30 fps video, not 48/50/60 fps.
 #   MFI_MAX_PIXELS  skip interpolation above this many pixels per frame.
 #                   Default 2073600 (1920x1080): VideoToolbox is not real time at 4K.
 #   MFI_PLUGIN   path to libmfi.dylib. Default: next to this script.
@@ -62,8 +64,14 @@ if not src_fps and clip.fps_num:
     src_fps = clip.fps_num / clip.fps_den
 target = _env_float("MFI_FPS", 0) or (globals().get("display_fps", 0) or 0) or 60.0
 max_pixels = _env_float("MFI_MAX_PIXELS", 1920 * 1080)
+max_src_fps = _env_float("MFI_MAX_SRC_FPS", 40)
 
-if src_fps and target > src_fps * 1.05 and clip.width * clip.height <= max_pixels:
+if (
+    src_fps
+    and src_fps <= max_src_fps + 0.01  # container_fps carries float noise (60.0000024)
+    and target > src_fps * 1.05
+    and clip.width * clip.height <= max_pixels
+):
     in_num, in_den = _rational(src_fps)
     out_num, out_den = _rational(target)
     clip = core.std.AssumeFPS(clip, fpsnum=in_num, fpsden=in_den)

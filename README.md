@@ -74,6 +74,7 @@ I vf toggle vapoursynth=~~/vapoursynth/mfi.vpy:buffered-frames=8:concurrent-fram
 | `MFI_SCENE` | 0.12 | 장면 전환 문턱(0\~1). 0이면 끈다 |
 | `MFI_OCC` | 1.5 | `flow`만: 가림 판정의 앞뒤 흐름 일치 허용치(픽셀) |
 | `MFI_MODE` | 0 | `flow`만: 0 = 흐름 투사, 1 = 선형 근사(비교용) |
+| `MFI_MAX_SRC_FPS` | 40 | 원본 fps가 이보다 높으면 보간하지 않는다(48/50/60fps 영상은 그대로 재생) |
 | `MFI_MAX_PIXELS` | 2073600 (1920×1080) | 이보다 큰 영상은 보간하지 않는다 |
 | `MFI_PLUGIN` | 스크립트 옆 `libmfi.dylib` | 플러그인 경로 |
 
