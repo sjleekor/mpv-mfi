@@ -44,6 +44,7 @@ mpv ──(디코딩된 YUV 프레임)──► mfi.vpy ──► mfi.Interpolat
 | `mpv/mfi.lua` | mpv Lua 스크립트: 프리셋, 메뉴, 단축키, 상태 표시, 해상도·fps 규칙 |
 | `mpv/mfi.conf` | `mfi.lua` 설정 예시 |
 | `scripts/install.sh` | 빌드하고 mpv 설정 폴더에 설치 |
+| `macos/mpv-mfi.applescript`, `scripts/install-app.sh` | Finder 우클릭으로 여는 앱 `mpv (mfi).app` |
 | `tools/eval.sh` | 정답 영상과 비교하는 품질 평가 (패닝, 가림, 빠른 패닝, 확대, 회전, 4K 패닝·가림) |
 | `tools/bench.mm` | 엔진 단계별 시간 측정 (`cmake --build build --target mfi_bench`, `build/mfi_bench 3840 2160`) |
 
@@ -69,6 +70,19 @@ scripts/install.sh
 hwdec=videotoolbox-copy
 video-sync=display-resample
 ```
+
+### Finder에서 열기
+
+```sh
+scripts/install-app.sh
+```
+
+`~/Applications/mpv (mfi).app`을 만든다. 동영상 파일을 우클릭해 "다음으로 열기 → mpv (mfi)"로 연다. 늘 이것으로 열려면 파일의 "정보 가져오기 → 다음으로 열기"에서 고르고 "모두 변경"을 누른다. 앱을 그냥 실행하면 빈 mpv 창이 뜨고, 거기에 파일을 끌어 놓으면 된다.
+
+- Homebrew mpv에는 앱 번들이 없어 Finder 메뉴에 나오지 않는다. 이 앱은 파일을 받아 mpv를 실행하는 AppleScript 애플릿이다. 동영상 형식(mp4, mkv, mov, webm, avi, ts 등)만 등록한다.
+- Finder에서 띄운 앱은 셸 설정(`.zshrc`)을 읽지 않는다. 그래서 mpv가 VapourSynth를 찾도록 앱이 `VSSCRIPT_PATH`를 직접 넣는다.
+- 외장 디스크의 파일을 처음 열 때 macOS가 "mpv (mfi)"의 접근 허용을 물을 수 있다.
+- 이렇게 띄운 mpv는 터미널 출력을 끈다(`pseudo-gui`). 보간이 안 되면 상태(`Alt+S`)에 나오는 이유를 보고, 더 자세한 것은 터미널에서 `mpv 파일`로 열어 본다.
 
 ### 쓰는 법
 
